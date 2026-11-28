@@ -68,7 +68,7 @@ xcodebuild -project FlowVision.xcodeproj -scheme FlowVision -configuration Relea
 
 ## 单元测试
 
-`PixyTests` 是宿主为 Pixy 的 XCTest target，只测纯逻辑（侧栏命名与排序规则、删除确认策略、URL 规范化、`SortKey` 比较等），不测界面。
+`PixyTests` 是宿主为 Pixy 的 XCTest target，只测纯逻辑（侧栏命名与排序规则、删除确认策略、URL 规范化、`SortKey` 比较等），不测界面。其中三份是架构降熵的「安全网」特征化测试——`CustomProfileGoldenTests`、`UserDefaultsSemanticsTests`、`FileDatabaseCharacterizationTests`（合计 91 个用例，全部在 2 秒左右跑完）：它们**描述现状而不是理想**，P5（数据与并发收口）/ P6（`SettingsStore`）的重构必须让它们原样通过，用法见下面的[设置与偏好的前后对比](#设置与偏好的前后对比v9)与[线程检查（TSan）](#线程检查tsan)。
 
 ```bash
 xcodebuild test \
@@ -85,6 +85,9 @@ xcodebuild test \
 - 宿主测试会启动一个 Pixy 窗口，测试结束后自动退出；本机跑的时候会短暂看到它。
 - 本机有 `LocalDev.xcconfig` 时 Debug 带 `LOCAL_DEV`，对纯逻辑测试没有影响。
 - 宿主测试首次在一个**新路径**下运行时（比如换了 `-derivedDataPath`），系统可能为这个新二进制弹出文件访问授权框；没人点的话测试宿主会卡住，表现为「The test runner hung before establishing connection」。点一次允许即可，或继续使用已授权过的 `.build/DerivedData-test`。
+- 授权框跟着**代码身份**走：宿主是未签名（临时签名）的，每次重新链接后 cdhash 都可能变，系统会为新的 cdhash 再问一次（`/usr/bin/log show --last 10m --predicate 'subsystem == "com.apple.TCC" AND eventMessage CONTAINS "PixyDbg"'` 里能看到 `AUTHREQ_PROMPTING` 与具体的服务名，如 `kTCCServiceSystemPolicyNetworkVolumes`、`…DocumentsFolder`）。没人点时测试要么在 350 秒后报「hung before establishing connection」，要么等授权框超时后才继续（实测在新路径下首次运行等过约 5 分钟）。`defaults write com.natinli.PixyDbg lastFolder "file:///tmp/"` 只能避免启动目录触发的那一个，避免不了应用自己枚举卷时触发的。
+- **测试代码不要读仓库里的文件**（尤其是 `~/Documents` 下的）：同一个原因，宿主进程第一次读受保护目录会卡在授权框上。曾有一版测试在新路径下读 `docs/dev/settings-keys.txt`，那个用例等了约一小时才因读取失败而跳过。要用的数据嵌进测试源码里。
+- 测试用 `UserDefaults(suiteName:)` 的一次性 suite（用后 `removePersistentDomain`），不碰 PixyDbg 的真实偏好域；`removePersistentDomain` 之后 `~/Library/Preferences/` 里可能留下 42 字节的空 `com.natinli.PixyTests.*.plist`（cfprefsd 异步落盘），可以直接删，无害。
 
 ## 新增源文件
 
@@ -140,7 +143,7 @@ CI 分成两个工作流，区别在于要不要占用 macOS runner：
 
 | 工作流 | runner | 触发 | 跑什么 |
 |---|---|---|---|
-| `.github/workflows/ci.yml`（CI checks） | `ubuntu-latest` | 每次 push / PR | `check-public-hygiene.sh`、`check-dependency-notices.sh`、`check-localization.py`、`ratchet.py check`、`ratchet.py docs`、`test-ratchet.sh`（见[棘轮检查](#棘轮检查结构只许变好)） |
+| `.github/workflows/ci.yml`（CI checks） | `ubuntu-latest` | 每次 push / PR | `check-public-hygiene.sh`、`check-dependency-notices.sh`、`check-localization.py`、`ratchet.py check`、`ratchet.py docs`、`test-ratchet.sh`（见[棘轮检查](#棘轮检查结构只许变好)）、`check-prefs-keys.py`、`test-check-prefs-keys.sh`（见[设置与偏好的前后对比](#设置与偏好的前后对比v9)） |
 | `.github/workflows/ci-build.yml`（CI build） | `macos-15` | push / PR，但 `paths-ignore` 掉 `docs/**`、`**.md`、`.trellis/**` | bootstrap 依赖 + `xcodebuild` Release 构建 + 上传产物 + Debug 配置下的 `xcodebuild test` |
 
 **为什么拆开**：macOS arm64 runner 配额紧张时，作业会排队约 15 分钟后直接以 `The job was not acquired by Runner of type hosted` 失败——这不是代码问题。而本仓库绝大多数提交是文档，没必要为此占用 macOS 配额。卫生检查反而**不能**跳过文档改动（敏感信息最常出现在文档与日志里），所以它单独放在 ubuntu 上，对任何改动都跑。
@@ -295,6 +298,65 @@ scripts/check-bundle-manifest.sh compare <A> <B> [--ignore-plist-key KEY]...  # 
 **清单里记什么**（每行：相对路径、标记、字段；按字节序排序）：`D` 目录；`L` 符号链接及其目标（不跟随，符号链接环不会卡住）；`F` 普通文件，按类型记——非 Mach-O 的资源（`.strings`、xib 编译出的 `.nib`、`.json`、图片……）记内容 sha256；Mach-O 可执行与动态库**只记架构**（`lipo -archs`，没有 `lipo` 时读头部），不记内容（每次构建都变）；`Info.plist` 不记哈希，展开成键路径 = 值（排序）；`*.car` 记 `assetutil -I` 去掉 `Timestamp` 行后的哈希；`_CodeSignature` 里的文件只记存在；没权限读的文件只记错误名；`K` 是 `Contents/Frameworks` 下的全部条目名。`.DS_Store` 不记。
 
 **为什么 `Assets.car` 与 storyboard 编译产物不直接记哈希**（实测：同一份源码连续构建两次，这几类文件的字节就不同）：`Assets.car` 只差一个时间戳，所以改记去掉时间戳的 `assetutil` 输出的哈希；`Main.storyboardc` 里的 `.nib` 每次构建对象编号都被重排（连大小都会变），只能记存在，其中的 `Info.plist` 把 UUID 抹成 `<uuid>` 后比较。**局限**：因此清单看不出「改了某个界面布局 / 改了代码」，只回答「文件集合、资源内容、`Info.plist`、框架、架构有没有变」；不看 quarantine 等扩展属性。
+
+## 设置与偏好的前后对比（V9）
+
+偏好（UserDefaults）key 是**外部契约**：用户机器的偏好域里已经存着它们，改名等于让老用户的设置丢失；`scripts/bench/run.sh` 也直接读写 `lastFolder` / `hasNormalExit`。P6 要把散落在 17 个文件里的 key 收进 `SettingsStore`，所以先有一套「迁移前后偏好零差异」的安全网：
+
+| 手段 | 守什么 | 怎么用 |
+|---|---|---|
+| `docs/dev/settings-keys.txt` + `scripts/check-prefs-keys.py` | **key 的集合**：源码里用到的每个 key 都与冻结清单一一对应 | `python3 scripts/check-prefs-keys.py`（CI 跑；0 一致 / 1 不一致 / 2 用法错误） |
+| `PixyTests/CustomProfileGoldenTests` | **整块 JSON 的格式**：`CustomStyle_v2_*` 里 `CustomProfile` 的 15 个字段名与类型、枚举整数取值、解码失败行为 | `xcodebuild test`（见[单元测试](#单元测试)） |
+| `PixyTests/UserDefaultsSemanticsTests` | **读取语义**：`value(forKey:) as? T` 的桥接规则、缺失 / 类型不符保持初始值 | 同上 |
+| `scripts/prefs-snapshot.sh` | **运行时的实际偏好**：`defaults export` 前后对比 | 见下 |
+
+**冻结清单** `docs/dev/settings-keys.txt`：固定 key 按字节序一行一个（带 `# 类型；默认值；备注`），末尾 `# dynamic prefixes` 段是动态键族前缀（`CustomStyle_v2_`、`videoPosition_`）。HEAD 上是 **67 个固定 key + 2 个前缀**；研究 `state-and-settings.md` §3.2 数的 76 个多出的 9 个是 `CustomStyle_v2_1…9` 九个槽位，源码里它们是 `"CustomStyle_v2_" + 按键` 拼出来的，不是字面量，所以归在前缀名下。新增 / 改名 / 删除 key 是用户可见的外部契约变更，需要评审，并在同一提交里更新清单。
+
+**`check-prefs-keys.py`**（python3 标准库，3.9 与 ubuntu 都能跑，约 0.1 秒）：去注释、屏蔽字符串内容后提取 `UserDefaults.standard.<方法>(… forKey: <key>)`、局部变量持有 `UserDefaults.standard`（`let defaults = …`）后的调用、`UserDefaults(suiteName:)` 变量、包装函数 `saveToUserDefaults(withKey:)` / `loadFromUserDefaults(withKey:)` 的调用点、`persistentDomain(…)?["key"]` 下标；key 可以是字符串字面量、`"前缀" + 变量` / `"前缀\(变量)"`（识别成前缀）、对 `static let x = "字面量"` 常量的引用，P6 之后还有 `SettingsKey` 枚举的 `case` / `…Prefix` 常量与 `.成员` 实参。失败时列出「源码有清单无」（`NEW`，带 文件:行）、「清单有源码无」（`GONE`，带清单行号）、无法静态解析的表达式（`???`）、尚未支持的写法（`register(defaults:)`、`@AppStorage` 等，先扩展脚本再放行）。附加选项：`--list` 打印提取到的全部 key，`--dump-freeze` 打印清单解析结果，`--root` / `--freeze` 指向别的副本；回归测试 `bash scripts/test-check-prefs-keys.sh`（87 条断言，在 `/tmp` 的源码副本里新增 / 删除 / 改一个字符 / 注释与字符串里的相似文字 / 动态键 / 别名 / 常量 / 包装 / 枚举 / 清单格式问题 / 用法错误）。
+
+**`prefs-snapshot.sh`**（只在 macOS 上有意义；回归测试 `bash scripts/test-prefs-snapshot.sh`，74 条断言）：
+
+```bash
+scripts/prefs-snapshot.sh snapshot com.natinli.PixyDbg /tmp/prefs-before.plist    # defaults export，只读该域
+# ……做操作 / 装新版本 / 跑一轮 SettingsStore 迁移后的构建 / 重启一次……
+scripts/prefs-snapshot.sh snapshot com.natinli.PixyDbg /tmp/prefs-after.plist
+scripts/prefs-snapshot.sh diff /tmp/prefs-before.plist /tmp/prefs-after.plist     # 0 一致 / 1 有差异 / 2 用法错误
+scripts/prefs-snapshot.sh diff before.plist after.plist --show-ignored            # 同时列出被忽略的键，看有哪些
+```
+
+- **域名必须显式给**，脚本没有默认域名、绝不默认去碰 `com.natinli.Pixy`；只接受 bundle id 式的名字（`defaults` 会把路径当 plist 文件，那样能读写任意文件）；输出文件已存在时拒绝覆盖（`--force` 才覆盖）。`snapshot` 只调用一次 `defaults export`，不写任何偏好。
+- **`diff` 只比较冻结清单里的 key 与动态前缀开头的 key**（白名单），清单外的键一律不参与。这是有意的选择：同一个偏好域里还会出现不是 Pixy 写的键（设置窗口的 frame 自动保存、最近文档、`NSNavLastRootDirectory`……），它们的完整清单随系统版本变化、没法穷举（研究 U9），白名单就不需要维护忽略清单。代价是 Pixy 新增了清单外的 key 时这里看不见——那一类由 `check-prefs-keys.py` 在源码层面拦截，两道互补。
+- 比较区分类型（`repr` 级别）：Bool `true` 与整数 `1`、字符串 `"1"`、`1.0` 互不相等——这正是读取语义里要区分的；值截断显示（Data 显示字节数与 sha1 前 8 位）；二进制与 XML 两种 plist 都能读。
+- 回归测试用一次性域名 `com.natinli.PixyPrefsSnapshotTest`（开始与结束都清理），并用 `defaults` 垫片断言 `snapshot` 只对该域调用了一次 `export`。
+
+**升级 / 迁移前后的核对流程**：① 改动前 `check-prefs-keys.py` 通过、三份测试通过、`snapshot` 一份「before」；② 做改动（P6 的 `SettingsStore` 迁移、给 `CustomProfile` 加字段……）；③ 同样三项再来一遍，并用**同一套操作**（打开目录、切布局、改几项设置、重启一次）生成「after」，`diff` 必须一致；有意的变化先单独批准、再同步清单与黄金样本。
+
+## 线程检查（TSan）
+
+D8 的结论先说：**暂不把 TSan 作为常规检查**，作为 P5（数据与并发）里手动的对照手段，对照下面的基线。
+
+```bash
+defaults write com.natinli.PixyDbg lastFolder "file:///tmp/"
+TEST_RUNNER_TSAN_OPTIONS="halt_on_error=0:abort_on_error=0:report_signal_unsafe=0" \
+xcodebuild test -project FlowVision.xcodeproj -scheme FlowVision -configuration Debug \
+  -derivedDataPath .build/DerivedData-tsan -enableThreadSanitizer YES \
+  CODE_SIGNING_ALLOWED=NO CODE_SIGN_IDENTITY=''
+```
+
+**必须带 `TEST_RUNNER_TSAN_OPTIONS`**：不带的话，Xcode 的默认行为是在**第一条** TSan 报告处 `abort()`，测试宿主在连上测试运行器之前就退出（「Early unexpected exit, operation never finished bootstrapping … abort() called」），一个用例都跑不了；加了 `halt_on_error=0:abort_on_error=0` 之后宿主继续运行、报告打印在 `xcodebuild` 的输出里（`TEST_RUNNER_` 前缀的环境变量会被去掉前缀后传给宿主进程）。
+
+**基线（HEAD 之上，macOS 15.7 / Xcode 26.3，arm64，Debug）**：当时跑了 223 个用例，0 个失败（其中一个是后来删掉的「读仓库里冻结清单」的用例，它在新路径下卡在系统授权框约一小时后被跳过，见[单元测试](#单元测试)；现在是 222 个）。TSan 下除去那个用例，其余共约 17 秒，最慢的是随机严格弱序性质测试 3.5 秒与 `UpdateChecker` 的回环网络用例（13 个用例共 10.5 秒）。**TSan 共 3 条报告、2 个位置，全部发生在宿主应用启动阶段（第一个用例开始之前），没有一条来自测试代码**——包括 `FileDatabaseCharacterizationTests` 里的多线程压力测试（持 `fileDB.lock()` 并发读写、锁外遍历快照、比较器多线程、`TaskPool` 多生产者消费者），它们在 TSan 下是干净的：
+
+| # | 位置 | 内容 | 对应研究 |
+|--:|---|---|---|
+| 1 | `ViewController.swift:1368` 与 `:1370`（`startBackgroundTaskThread()` 里 readInfo 的 `OperationQueue` 工作线程；1370 是 `defer` 里复位） | 两个 GCD 工作线程并发写 `PublicVar.isInStageTwoProgress`（裸 `Bool`，写 / 写竞争），报告 2 条（1368↔1370、1370↔1370） | R-5 |
+| 2 | `ViewController.swift:1565`（thumb 的 `OperationQueue` 工作线程） | 两个工作线程并发写 `PublicVar.isInStageThreeProgress`，报告 1 条 | R-5 |
+
+它们是**历史遗留的、早就存在的**（研究 `file-db-and-concurrency.md` R-5 预测过 `ViewController.swift:1368,1565`），不是本次引入的；实际在 arm64 / x86 上是无害的标量写，只是 TSan 会报。**没有出现**的：R-3（后台回收线程清 `image` 与主线程锁外读）、R-4（主线程锁外写 `FileModel` 与后台锁内读）、`dirModel.ver` 的锁外读——这些需要滚动 / 进大图 / 改排序等界面路径，单元测试宿主不会走到；TSan 只报告执行到的路径，所以「3 条」不是「只有 3 个问题」。
+
+**怎么用**：P5 步骤 0 的基线就是上面这张表；步骤 2、3（`withLock` 改写）、6（`db` 收口）、7（封闭 `FileModel`）之后各跑一次，**不许出现新的报告**，步骤 7 之后「已知项」应归零（需要给这两个标志一个明确的同步方式，那是 P5 的事，不在 P0）。想做界面路径的 TSan（R-3 / R-4），用 `scripts/bench/run.sh` 同样的方式带 TSan 构建的 Debug 版手动滚动 / 进大图，不属于这个自动化基线。
+
+**为什么现在不常规化**：① 需要 `TEST_RUNNER_TSAN_OPTIONS` 才能跑完（默认会让宿主在第一条报告处中止）；② 现有 3 条来自产品代码，在 P5 修掉之前门禁会一直是红的，没有意义；③ 新 derivedDataPath 的首次运行要过一次系统授权框（见[单元测试](#单元测试)）；④ TSan 构建是独立的一整套产物（`Objects-normal-tsan`），多占一份编译时间与磁盘。CI 的 macOS 配额也紧张。
 
 ## 常见构建问题
 

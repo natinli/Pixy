@@ -6,6 +6,19 @@
 
 ## [Fork] 未发布
 
+### 内部：偏好前后对比与文件数据库的特征化测试（P0 安全网的最后一块）
+
+为后面「设置收进 `SettingsStore`」「文件数据库加锁收口」准备「改完行为没变」的证明，**只新增脚本、测试与文档，没有改任何应用代码**：
+
+- **偏好 key 冻结**：`docs/dev/settings-keys.txt` 固化了源码里用到的 67 个固定 UserDefaults key（含系统键 `AppleLanguages`、整块 JSON 的 `CustomStyle_v2_current`）与 2 个动态键族前缀（`CustomStyle_v2_`、`videoPosition_`），每个带类型 / 默认值 / 备注。（研究数的 76 个多出的 9 个是 `CustomStyle_v2_1…9` 槽位，源码里由前缀拼出，归在前缀名下。）`scripts/check-prefs-keys.py`（python3 标准库，约 0.1 秒）从源码提取全部写法——`UserDefaults.standard.…`、局部变量别名、`UserDefaults(suiteName:)`、`saveToUserDefaults(withKey:)` 包装、`persistentDomain` 下标、常量引用、动态键——与清单逐项比较，新增 / 改名 / 删除 / 无法解析 / 未支持的写法都失败并点名 key 与 文件:行；接进 `ci.yml`（ubuntu），回归测试 `scripts/test-check-prefs-keys.sh`（87 条断言，`LANG` 未设置与 `zh_CN.UTF-8` 各跑一遍）。
+- **偏好前后对比**：`scripts/prefs-snapshot.sh snapshot <域名> <out.plist>` 与 `diff <before> <after>`——`defaults export` 导出快照，只比较冻结清单里的 key 与动态前缀（白名单，所以不用维护 AppKit 自动写入键的忽略清单），报「只在前 / 只在后 / 值不同」，类型也区分（Bool `true` ≠ 整数 `1`）；域名必须显式给、绝不默认碰真实偏好域。回归测试 `scripts/test-prefs-snapshot.sh`（74 条断言，一次性测试域 + `defaults` 垫片）。
+- **`CustomProfileGoldenTests`**（21 个用例）：`CustomProfile` 的 15 个 JSON 字段名与类型、枚举整数取值、每个字段缺失 / 类型不对 / 越界时整块解码失败、老格式（`dict` 为空）的魔法键默认值、未知字段被忽略；并把「解码失败回落默认值、下一次保存整块覆写、多窗口后写者赢」这个已知缺陷（R1）钉成断言——**只描述、不修**。
+- **`UserDefaultsSemanticsTests`**（17 个用例，隔离 suite）：实测 `value(forKey:) as? Bool / Int / Float / Double / String / [String] / Data` 对 30 种写入值的桥接规则整表（`as? Bool` 只认 0 / 1，`as? Float` 不认不能精确表示成 Float 的 Double 如 `0.1`，字符串从不被当成数字），「缺失或类型不符保持初始值」读取模式的两种等价写法，以及带类型访问器（`bool(forKey:)`）会翻转 16 个默认 true 的开关——SettingsStore 的读取必须与此等价。
+- **`FileDatabaseCharacterizationTests`**（53 个用例）：`SortKey` 21 种排序的主键顺序与并列退路径规则、文件夹优先、路径比较规则、严格弱序随机性质测试；BTree `Map` 的行为；`DirModel.changeSortType`（`FileModel.id` 不更新、EXIF 字段被重置）；`DatabaseModel` 与「找下一个有图的目录」游走逻辑；`TaskPool`；`ver` 令牌的过期写回；并发压力（多线程持 `fileDB.lock()` 并发读写、快照锁外遍历、比较器多线程、`TaskPool` 多生产者消费者；去掉一处加锁后该测试会在 3 次里崩 2 次，说明有牙齿）。**描述现状不描述理想**，其中一条推翻了研究的一个假设：相等的键赋值给 `Map` 时，BTree 是用新键对象整个替换旧键（不是「旧键保留、只换 value」）。
+- **TSan 试跑**（D8）：宿主测试在 `TEST_RUNNER_TSAN_OPTIONS=halt_on_error=0:abort_on_error=0` 下可以跑完（不带的话 Xcode 默认在第一条报告处中止宿主）；全部用例通过，TSan 共 3 条报告、2 个位置，全部在宿主启动阶段、没有一条来自测试代码——`ViewController.swift:1368/1370` 与 `:1565` 两个后台工作线程并发写 `isInStageTwoProgress` / `isInStageThreeProgress`（研究 R-5 预测过的历史遗留，不是本次引入）。结论：暂不常规化，作为 P5 的手动对照基线，见 [docs/dev/build.md](docs/dev/build.md#线程检查tsan)。
+
+**用户可见行为不变，没有改任何应用代码。** 局限：特征化测试只固化「今天的样子」，不证明它是对的（包括评级「A」是从高到低、`changeSortType` 不更新 `FileModel.id`、不同 `sortType` 的目录键互相「相等」这类不那么合理的现状）；EXIF / 评级 / 标签排序用预填值绕开读文件，`LRUqueue` 与 `treeTraversal` 在 `ViewController` 里没有测；TSan 只报告执行到的路径。另记一个环境坑：宿主测试在新的 `derivedDataPath` 下、或宿主重新链接后（未签名，cdhash 变），系统会重新弹授权框，没人点就卡到超时；测试代码因此不要读仓库里的文件（见 [docs/dev/build.md](docs/dev/build.md#单元测试)）。
+
 ### 内部：move-only 校验、Release bundle 清单，以及棘轮的「搬迁许可」
 
 架构降熵的安全网又补三样，为后面「拆巨型文件、搬进 `PixyCore` 包」这类只搬不改的提交准备：

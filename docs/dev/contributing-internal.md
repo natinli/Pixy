@@ -21,7 +21,7 @@
 | 文件操作 | `FileOperation.swift`；操作后记得同步 `EnhancedIndex`（标签索引） |
 | 搜索/过滤 | `Search.swift`；过滤条件由 `treeTraversal` 在扫描时应用 |
 | 手势 | `ViewController._rightMouse*`（轨迹采集）+ `RightMouseGesture.analyzeGesture`（判定）+ `switchDirByDirection`（执行） |
-| 新设置项 | `GlobalVariable.swift` globalVar + 对应 `SettingsViews/` 面板 |
+| 新设置项 | `GlobalVariable.swift` globalVar + 对应 `SettingsViews/` 面板；**新的 UserDefaults key 必须同时加进 `docs/dev/settings-keys.txt`**（固定 key 按字节序排序、带 `# 类型；默认值`），否则 CI 的 `check-prefs-keys.py` 会失败；读取沿用 `if let x = …value(forKey:) as? T { 属性 = x }`（缺失 / 类型不符保持初始值，不要用 `bool(forKey:)`，见 `UserDefaultsSemanticsTests`） |
 | 目录扫描逻辑 | `FileSystem.swift treeTraversal`（注意递归方向与过滤链） |
 | 缓存策略 | `ImageProcess.swift` LargeImageProcessor / ThumbImageProcessor / CustomCache |
 | 新增/修改纯逻辑（命名、排序、URL、策略） | 先抽成无状态函数/枚举，在 `PixyTests/` 里加用例（命令见 [build.md](build.md#单元测试)）；`SidebarNaming`、`DeleteConfirmPolicy` 是现成的写法 |
@@ -32,8 +32,9 @@
 1. **同步文档**：`docs/dev/modules.md` 对应文件章节；影响架构时 `docs/dev/architecture.md`；用户可见功能 `docs/user/usage.md`；版本变更 `CHANGELOG.md`。维护规则见 [index.md](../index.md)。
 2. 跑 `python3 scripts/ratchet.py check`（见 [build.md](build.md#棘轮检查结构只许变好)，不需要 Xcode，约 0.5 秒；CI 也会跑）：文件 / 函数长度、`globalVar` / `publicVar` / 服务定位器、手动加锁、`UserDefaults.standard`、注释掉的代码、TODO、层间引用、死符号都只许不变或变少。超过 500 行的文件不许再变长，新文件必须 ≤500 行且最长函数 ≤80 行——新逻辑放进新的小文件 / 小函数。数字**变好了**（出现 `BETTER`）就跑 `python3 scripts/ratchet.py update`，把 `scripts/ratchet-baseline.txt` 一起提交；`update` 只许变好，确属必要才 `--force --reason '原因'`（会留 waiver 记录）。改了 `modules.md` / `architecture.md` 里的行数 / 文件数，或增删了源文件，再跑 `python3 scripts/ratchet.py docs`，偏差为 0 才算同步完。
    **搬迁提交**（拆文件、搬进包，只搬不改）走另一条路：`python3 scripts/check-move-only.py --worktree` 证明只是搬迁 → `python3 scripts/ratchet.py update --allow-moves`（`extension` 外壳之类的包装行用 `--allow` 逐类放行，两步参数相同）→ 普通 `check` 通过 → 搬迁与基线同一个提交；**搬与改必须分成两个提交**（改的那个按普通规则检查）。细则与局限见 [build.md](build.md#搬迁提交拆巨型文件把代码搬进包)。结构改动（同步文件夹迁移、搬进包）前后各用 `scripts/check-bundle-manifest.sh generate` 生成 Release bundle 清单再 `compare`，证明产物没变，清单不提交（见 [build.md](build.md#release-bundle-清单)）。
-3. 跑 `xcodebuild test`（见 [build.md](build.md#单元测试)）；构建 + 冒烟：打开目录、切四种视图、进出大图、缩放、视频、标签过滤（有 Xcode 环境时）。
-4. 在 `docs/session-log.md` 记录本次改动。
+3. **动了 UserDefaults key / `CustomProfile` 的字段 / 偏好读取方式**：跑 `python3 scripts/check-prefs-keys.py`（不需要 Xcode，CI 也会跑）。偏好 key 是**外部契约**——用户机器上的偏好域里已经存着它们，改名 = 老用户的设置丢失；`scripts/bench/run.sh` 也直接读写 `lastFolder` / `hasNormalExit`。所以新增 / 改名 / 删除 key 是用户可见变更，要评审，并在同一提交里更新 `docs/dev/settings-keys.txt`（及动态键族前缀）；`CustomProfile` 的存储属性名就是 JSON 字段名，增删改名都会让老用户的 `CustomStyle_v2_*` 解码失败并被默认值覆盖，必须同步 `PixyTests/CustomProfileGoldenTests` 的黄金样本并先加自定义 `init(from:)` 兜底。升级 / 迁移前后的实际偏好用 `scripts/prefs-snapshot.sh` 对比（见 [build.md](build.md#设置与偏好的前后对比v9)）。
+4. 跑 `xcodebuild test`（见 [build.md](build.md#单元测试)）；动了 `DataModel.swift` 的 `SortKey` / `FileModel` / `DirModel` / `DatabaseModel` / `TaskPool` 或加锁方式，`FileDatabaseCharacterizationTests` 必须原样通过（它描述的是现状，断言要改就是行为变更，要在提交里说明并单独批准）；构建 + 冒烟：打开目录、切四种视图、进出大图、缩放、视频、标签过滤（有 Xcode 环境时）。
+5. 在 `docs/session-log.md` 记录本次改动。
 
 ## fork 上游同步策略
 
