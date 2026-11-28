@@ -2,6 +2,43 @@
 
 本日志由 Codex、Claude 或人工共同维护。每个会话条目标题必须标注执行者：`[Codex]`、`[Claude]` 或 `[人工]`。**条目按时间倒序排列：最新条目在最顶部。** 项目级日志记录完整细节；外层 nilo 仓库 `docs/session-log.md` 只记简要条目并指向这里。
 
+## 2026-11-29
+
+### [Claude] · 架构降熵 P0：安全网与量尺（Trellis 任务 11-28-pixy-architecture-entropy · pixy-arch-p0-safety-net；**没有改产品代码**）
+
+- TL;DR：用户批准规划后开始 P0。在动任何结构之前，先建能自动度量、自动守住的尺：结构棘轮（只许变好）、搬代码不改逻辑的校验、bundle 清单对比、偏好 key 冻结与前后对比、数据库特征化测试、基线守卫。P0 期间**只新增脚本、测试、基线、文档与 CI 步骤**，Pixy 的产品 Swift 代码一行没动。提交 `976493c`…`78cdadf`（共 11 个），全部已推送；GitHub 上 ubuntu 的 CI（14 个步骤，含全部新脚本与自测）与 macOS 的 CI（宿主 `xcodebuild test`，**222 个用例全绿**）都通过。**未发版。P0-d（亮屏性能基线）因需要用户在场而顺延，作为 P2 的硬前置。**
+
+#### 做了什么（按步）
+
+- **P0-a 棘轮** `scripts/ratchet.py` + `scripts/ratchet-baseline.txt` + `scripts/test-ratchet.sh`：度量文件 / 函数长度分布、`globalVar` / `publicVar` / 服务定位器引用数、`fileDB` 与全部 `lock/unlock`、线程原语、`UserDefaults` 调用、注释掉的代码、层间违规、禁用 import、死的顶层符号、同步根里的杂散 / 同名文件；基线逐文件逐函数记录（行序稳定、diff 友好），`check` 只许不变或变好，新文件走严格阈值，`update` 只允许收紧（`--force` 必须给 `--reason`），`docs` 检查 `modules.md` / `architecture.md` 的行数与文件数漂移（改正了 9 个数字）。接进 `ci.yml` 的 ubuntu 任务（约 0.4 秒，不占 macOS 配额）。
+- **P0-b** `scripts/check-move-only.py`（证明一次改动只是搬代码）、`scripts/check-bundle-manifest.sh`（`generate` / `compare` 确定性的 .app 清单：真实 Release 产物 588 项、两次生成逐字节相同、另一次同源码构建对比一致）、棘轮的**搬迁许可** `update --allow-moves`（仅当 move-only 通过时，纯搬迁不需要 `--force`：全局合计不许变差、已有文件不许变长、新文件承接搬来的计数与函数但 ≤1200 行、≥100 行函数按「所属类型.函数名」跨文件认领；禁用 import 等绝对规则不豁免）。这是为 P3 的拆分准备的。
+- **P0-c** 偏好冻结：`docs/dev/settings-keys.txt`（**67 个固定 key + 2 个动态前缀** `CustomStyle_v2_` / `videoPosition_`；研究里的 76 含 `CustomStyle_v2_1…9`）、`scripts/check-prefs-keys.py`、`scripts/prefs-snapshot.sh`（`defaults export` 前后对比，只比较冻结清单里的 key——白名单思路，不用维护 AppKit 自动写入键的忽略清单）、`CustomProfileGoldenTests`（21，15 个 JSON 字段名与类型）、`UserDefaultsSemanticsTests`（17，`as? Bool/Int/Float/Double` 对各类存储值的实测语义，例如存成 Double 的 0.1 用 `as? Float` 读得 nil，P6 的 SettingsStore 必须保持）、`FileDatabaseCharacterizationTests`（53，21 种排序的主序与 tie-break、BTree `Map` 行为、`FileModel` / `DirModel` / `DatabaseModel` / `TaskPool` 现状、并发压力——临时去掉一处锁会崩，说明测得到东西）。TSan 试跑：启动阶段 3 条报告（`isInStageTwoProgress` / `isInStageThreeProgress` 的竞争，正是研究 R-5 预测的），结论 D8：暂不常规化，留作 P5 基线。
+- **对抗式复核**（trellis-check）：构造会骗过工具的样例，发现并修了 13 类假阴性（`b45731b`）——偏好 key 检查漏掉 `self.defaults.set` / 别名 / `suiteName` 等写法（现在追踪不到的位置一律报错，fail-closed）；棘轮的「≥100 行函数不许变长」可靠改名绕过（新增逐文件 `fn_lines_ge_100`）；运算符函数 `SortKey.<`（139 行）没算函数（修后 `fn_ge_100` 51→52）；字符串插值里的 `globalVar` 不计数；度量根外的 `.swift` 躲得过所有指标（新增 `unmeasured_swift_files`）；`PixyCore` 的禁用 import 改成允许清单（WebKit / PDFKit / Quartz / MetalKit 会连带 AppKit）；`fileDB.lock ()` / 换行的 `.unlock()` 躲得过计数；`fileDB.db` 直接访问 91 处现在计数（AC-S.5 的目标是 0）；`check-move-only` 的 `--allow` 改整行匹配、只忽略纯 import 行，输出点名「顺序类盲区」文件。
+- **P0-e 基线守卫**（复核指出的最大残余缺口「基线自证」）：`check` 拿同一提交里的基线来比，手改 `ratchet-baseline.txt` 的数字就能让它通过。新增 `ratchet.py check-baseline --base REF`（把 REF 时刻的基线与当前基线按全局合计比较，另有 `fn_cap_lines` 与逐文件上限守卫；新增 waiver 点名警告、`--fail-on-new-waiver` 可让它失败）和 `check --strict-improve`（计数类等改善必须同时 `update` 锁进基线，不会被之后新增的债务「花掉」）；CI 里选基准（PR 取 `base.sha`，push 取 `event.before`，不可用退化为 `HEAD~1`，再不行跳过）。两条互不重叠的车道各自 `update` 后合并，基线文件无冲突。
+
+#### 验证
+
+- 五个自测：`test-ratchet.sh` 317、`test-check-move-only.sh` 127、`test-check-bundle-manifest.sh` 95、`test-check-prefs-keys.sh` 111、`test-prefs-snapshot.sh` 77，**`LANG` 未设置与 `zh_CN.UTF-8` 下各通过一遍**，系统 Python 3.9 通过；复核代理另在 Debian 容器（Python 3.13，无 git）里跑过棘轮的目录遍历路径与大部分自测。
+- 宿主测试 222 个（131 + 91）由 macOS CI 验证全绿；ubuntu CI 的 14 个步骤全绿，基线守卫在 CI 里真实运行过（日志里有 `baseline guard OK（相对 e6c6001… 没有变差）`）。
+- 复核代理把真实的 `CustomProfile` / 枚举 / `UserDefaults` 扩展原样拷进临时 SwiftPM 小包跑了 38 个用例，对 `CustomProfile` 做 12 个变异（改字段名、枚举前插、改类型、改默认、改魔法键默认……）全部被发现。
+
+#### 事故与教训
+
+- **P0-c 的实现代理被用户的用量上限打断过一次**，恢复后继续；**本机宿主 `xcodebuild test` 被一个等待用户点击的 macOS 系统权限弹窗挡住**（TCC 的「网络卷宗」授权，大概率与本机现在挂着 OrbStack 的 NFS 卷有关；代理在 TSan 试跑换了 DerivedData 路径之后触发，挂了约 59 分钟）。**我没点、没杀 `CoreServicesUIAgent`，因为授不授权是用户的决定**；宿主测试改由 macOS CI 验证。用户回来后点一下弹窗即可恢复本机宿主测试。
+- 提醒自己：为核对而随手跑的 `docker images` / `orb list` 可能让 OrbStack 起来并挂载 NFS 卷，进而触发应用的权限弹窗——下次在跑 GUI / 宿主测试前注意本机挂载状态。
+
+#### 已知局限（已如实写进 build.md）
+
+- `check-move-only` **不能证明语义等价**：同文件里两行对调、把一行搬进另一个函数 / `if`、花括号移位、`#if` 内外搬动都会通过（输出会点名这类文件，评审必须用 `git diff --color-moved` 核对）；`import` 换模块、`private`→`public` 也不会被发现（已记录的取舍）。
+- 棘轮不计数的写法：`let gv = globalVar` 之后的别名使用、`os_unfair_lock` / `OperationQueue` / `DispatchGroup`（P5 开始时再加）、超长闭包 / 计算属性不算函数、放进 `PixyTests` 的代码；基线守卫改不了「新文件带着层间引用进来」「手写一条格式正确的 waiver」「改 `ci.yml` 删掉这一步」——靠评审与 `main` 的分支保护。
+- bundle 清单看不见主程序和 FFmpeg 框架二进制的内容、`Main.storyboardc` 里的 nib、`_CodeSignature` 内容；它证明的是「文件集合与资源」没变，不是「代码没变」。
+- `UserDefaultsSemanticsTests` 测的是 Foundation 的桥接行为，不是 Pixy 自己的读取代码，所以抓不到 Pixy 的回归，只对 P6 的 SettingsStore 有参照价值；`CustomProfileGoldenTests` 的「回落与覆写」用镜像函数、数据库测试里的邻居目录游走用复制的函数，暂时不能替代对生产函数的测试。
+
+#### 顺延 / 未完成
+
+- **P0-d 亮屏性能基线**（AC-0.7）：需要用户在场、亮屏、已解锁，连续跑两次 `scripts/bench/run.sh` 补进 `docs/dev/performance-baseline.md`；**已转为 P2 的硬前置**（P2 搬 `MyTimer` 在加载热路径上，搬前必须有亮屏基线）。
+- 用户回来后需要点掉那个系统权限弹窗，本机宿主测试才能恢复。
+
 ## 2026-11-28
 
 ### [Claude] · 规划：架构降熵与规范化（Trellis 任务 11-28-pixy-architecture-entropy；**只做规划，没有改产品代码**）
