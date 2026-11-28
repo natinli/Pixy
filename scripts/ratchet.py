@@ -12,9 +12,25 @@
           --strict-improve   有未锁定的改善也失败（想防止改善悄悄丢失时用）
   update  把基线重写为当前值，只允许基线变好：有任何变差（含新文件超过严格阈值）就拒绝并列出原因。
           --force --reason 原因   变差也写入，并在基线里追加 waiver 行留痕（绝对规则不可豁免）
+          --allow-moves [--allow REGEX ...]   搬迁许可：见下「搬迁许可」
   docs    检查 docs/dev/modules.md 与 architecture.md 里的「（N 行）」「（N 文件）」「共 N 个 Swift 文件」
           与实际是否一致（有偏差退出 1；--warn-only 只打印）
   report  只打印当前各指标、最大文件 / 函数、层间引用、死符号候选，不判定
+
+搬迁许可（check / update 都可加 --allow-moves）
+  拆巨型文件、把代码搬进包的提交会被「新文件严格阈值」和「函数按 文件::函数名 记基线」判成变差。
+  一批被 scripts/check-move-only.py --worktree 证明为纯搬迁（没有新增 / 删除 / 修改的代码行）的改动，
+  可以不用 --force 更新基线，但判定换成「搬迁规则」：
+    1 全局合计不许变差（每个计数、files_ge_*、fn_ge_*、fn_max_lines、max_file_lines；其中 layer_violations /
+      layer_violating_files 改按「不同的 (源层, 目标层, 类型) 三元组集合不许变大」判，因为每多一个
+      extension ViewController 文件，按文件计的层间违规数就机械地 +1）；
+    2 已有文件的行数不许变长、各项指标不许变差（往已有文件里搬东西不属于搬迁许可）；
+    3 新文件允许承接搬来的计数与函数，但行数上限 MOVE_NEW_FILE_MAX_LINES；
+    4 ≥100 行的函数按「所属类型.函数名」跨文件匹配，搬到新文件的同名函数继承基线，行数不许变多；
+    5 禁用 import / 杂散文件 / 重名文件这类 =0 的绝对规则不因搬迁豁免；
+    6 通过后基线照常逐文件逐函数写回。
+  标准动作（在提交之前）：check-move-only.py --worktree 通过 → ratchet.py update --allow-moves → 普通 check 通过 → 提交（搬迁与基线同一提交）。
+  --allow REGEX（可重复）原样转给 check-move-only.py，放行搬迁带来的包装行（extension 外壳、public init）。
 
 判定方式（指标全表见 `report`）
   down  棘轮：只许不变或变小。基线按「文件」逐行记录，全局数字由 check 按文件聚合出来，
@@ -35,6 +51,8 @@
   * 死符号 = 顶层声明名在全工程（含测试）只出现 1 次，不处理 #selector / storyboard / 反射，只是候选。
   * 注释掉的代码是行级正则启发式，会有误报；只用来「不许增加」，不能和别的口径的数字对账。
   * 编译器管不到 import 系统框架：禁用 import 表由本脚本把关（FORBIDDEN_IMPORTS）。
+  * 搬迁许可只信 check-move-only.py 的「行多重集合」比较，那不证明语义等价（见 docs/dev/build.md 的「搬迁校验」）；
+    它放行的是「棘轮指标」，不替代编译 / 测试 / 看 diff。
 """
 import argparse
 import datetime
@@ -58,6 +76,13 @@ TEST_RE = re.compile(r"^(?:PixyTests/|Packages/[^/]+/Tests/).+\.swift$")
 # 新文件的严格阈值；已有文件的行数上限 = max(基线行数, FILE_FREE_LINES)
 STRICT = {"file_lines": 500, "fn_lines": 80}
 FILE_FREE_LINES = STRICT["file_lines"]
+
+# 搬迁许可（update / check --allow-moves）。搬迁产生的新文件行数上限：研究 god-functions §3 的拆分图里最大的
+# 落点是 FileTransfer.swift（约 1200 行）；高于它说明拆得不够细，应当先继续拆再搬。普通新文件仍是 STRICT 的 500 行。
+MOVE_NEW_FILE_MAX_LINES = 1200
+MOVE_ONLY_SCRIPT = "scripts/check-move-only.py"
+# 这两项是按文件数的启发式计数，拆文件会机械地变多，搬迁许可下改用三元组集合判定
+LAYER_METRICS = ("layer_violations", "layer_violating_files")
 
 # 将来 Xcode 同步文件夹的根：根内只能放源码与真正的资源，其它文件会被当资源拷进 bundle
 SYNC_ROOTS = ("FlowVision/Sources/", "FlowVision/Resources/", "PixyTests/")
@@ -133,6 +158,7 @@ HINTS = {
     "forbidden": "这一层禁用这些 import（编译器管不到系统框架）：把依赖留在 App 层，用协议注入。规则表在 scripts/ratchet.py 的 FORBIDDEN_IMPORTS。",
     "stray": "同步文件夹根里只能放源码与真正的资源（.swift .xib .storyboard .xcstrings、xcassets 内容、icon.png）：说明文档、草稿、备份放到根外；确需新资源类型就改 scripts/ratchet.py 顶部的 SYNC_OK_EXT。",
     "dup": "同一个构建目标里文件名不能重复（同名资源会被平铺进 bundle 而冲突）：改名。",
+    "move": "搬迁许可只给纯搬迁：已有文件不许变长 / 指标不许变差，新文件 ≤1200 行，≥100 行的函数要有同名（含所属类型）的来源，不许产生新的层间依赖。夹带改动请拆成两个提交（先搬后改，改的那个按普通规则检查）。",
     "force": "确属必要时：python3 scripts/ratchet.py update --force --reason '原因'（会在基线里留下 waiver 记录，评审时看得到）。",
 }
 
@@ -335,6 +361,64 @@ def find_functions(code):
     return out
 
 
+OWNER_RE = re.compile(r"^[ \t]*(?:@\w+(?:\([^)]*\))?\s+)*(?:(?:public|internal|private|fileprivate|open|final|indirect)\s+)*(?:class|struct|enum|protocol|actor|extension)\s+([A-Za-z_][\w.]*)", re.M)
+OWNER_SKIP = frozenset(["func", "var", "let", "init", "deinit", "subscript", "operator", "where", "static", "final",
+                        "override", "private", "public", "internal", "fileprivate", "open", "lazy", "weak", "dynamic"])
+
+
+def owner_spans(code):
+    """[(起始行, 结束行, 类型名)]：class / struct / enum / protocol / actor / extension 的花括号范围（extension 取被扩展的类型名）。"""
+    line_starts = [0]
+    for m in re.finditer("\n", code):
+        line_starts.append(m.end())
+
+    def line_of(pos):
+        lo, hi = 0, len(line_starts) - 1
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if line_starts[mid] <= pos:
+                lo = mid
+            else:
+                hi = mid - 1
+        return lo + 1
+
+    spans = []
+    for m in OWNER_RE.finditer(code):
+        name = m.group(1)
+        if name in OWNER_SKIP:
+            continue
+        b = code.find("{", m.end())
+        if b < 0:
+            continue
+        depth, k = 0, b
+        while k < len(code):
+            ch = code[k]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    break
+            k += 1
+        if depth:
+            continue
+        spans.append((line_of(b), line_of(k), name))
+    return spans
+
+
+def function_owners(code, funcs):
+    """{函数起始行: 所属类型名}；顶层函数没有所属类型（空串）。取包含该行的最内层类型。"""
+    spans = owner_spans(code)
+    out = {}
+    for _, start, _, _ in funcs:
+        best = None
+        for s, e, name in spans:
+            if s <= start <= e and (best is None or s >= best[0]):
+                best = (s, name)
+        out[start] = best[1] if best else ""
+    return out
+
+
 def top_level_decls(code):
     """花括号深度为 0 处声明的名字：类型 / 函数 / 变量。"""
     names = {"type": set(), "func": set(), "var": set()}
@@ -384,6 +468,7 @@ def analyze_file(rel, text):
     return {
         "rel": rel, "rec": rec, "funcs": funcs, "words": words,
         "imports": sorted(set(IMPORT_RE.findall(code))), "decls": top_level_decls(code),
+        "owners": function_owners(code, funcs) if any(f[3] >= 100 for f in funcs) else {},
         "violations": [],
     }
 
@@ -424,6 +509,8 @@ class Snapshot(object):
         self.infos = {}        # 生产代码：rel -> analyze_file 结果
         self.recs = {}         # 生产代码：rel -> 逐文件记录（写进基线的那些字段）
         self.fns = {}          # 「rel::名字」-> 行数，只含 ≥100 行的函数
+        self.fn_owner = {}     # 「rel::名字」-> 限定名「所属类型.名字」（顶层函数就是名字），搬迁许可跨文件匹配用
+        self.edge_set = set()  # {(源层, 目标层, 类型名)}：层间违规的去重三元组
         self.dead = {}         # (kind, name) -> rel
         self.forbidden = []    # [(rel, import)]
         self.stray = []        # [路径]
@@ -472,6 +559,7 @@ def measure(root):
             if LAYER_RANK[dst] > LAYER_RANK[src]:
                 info["violations"].append((t, dst))
                 snap.edges[(src, dst)].append((rel, t))
+                snap.edge_set.add((src, dst, t))
         info["rec"]["layer_violations"] = len(info["violations"])
 
     # 死的顶层符号候选：顶层声明名在全工程（含测试）只出现 1 次
@@ -492,6 +580,8 @@ def measure(root):
             seen[name] += 1
             key = "%s::%s" % (rel, name) + ("" if seen[name] == 1 else "#%d" % seen[name])
             snap.fns[key] = n
+            owner = info["owners"].get(start, "")
+            snap.fn_owner[key] = "%s.%s" % (owner, name) if owner else name
 
     # 同步根里的杂散文件 / 重名文件
     groups = defaultdict(list)
@@ -546,6 +636,8 @@ class Baseline(object):
     def __init__(self):
         self.files = {}
         self.fns = {}
+        self.fn_q = {}      # 「rel::名字」-> 限定名（旧格式的基线没有这一列）
+        self.edges = None   # {(源层, 目标层, 类型名)}；旧格式（有层间违规却没有 edge 行）时为 None
         self.dead = set()
         self.waivers = []   # 原样保留的 waiver 行（tab 切分后的字段表）
 
@@ -567,7 +659,9 @@ def baseline_lines(snap, waivers):
     for rel in sorted(snap.recs):
         out.append(file_line(rel, snap.recs[rel]))
     for key in sorted(snap.fns):
-        out.append("fn\t%s\t%d" % (key, snap.fns[key]))
+        out.append("fn\t%s\t%d\t%s" % (key, snap.fns[key], snap.fn_owner.get(key, "")))
+    for src, dst, name in sorted(snap.edge_set):
+        out.append("edge\t%s\t%s\t%s" % (src, dst, name))
     for kind, name in sorted(snap.dead):
         out.append("dead\t%s\t%s" % (kind, name))
     for w in waivers:
@@ -595,6 +689,12 @@ def parse_baseline(path):
                 base.files[p[1]] = rec
             elif p[0] == "fn":
                 base.fns[p[1]] = int(p[2])
+                if len(p) > 3 and p[3]:
+                    base.fn_q[p[1]] = p[3]
+            elif p[0] == "edge":
+                if base.edges is None:
+                    base.edges = set()
+                base.edges.add((p[1], p[2], p[3]))
             elif p[0] == "dead":
                 base.dead.add((p[1], p[2]))
             elif p[0] == "waiver":
@@ -603,6 +703,8 @@ def parse_baseline(path):
                 raise ValueError("未知行类型 %r" % p[0])
         except (ValueError, IndexError) as e:
             raise ValueError("%s 第 %d 行无法解析（%s）：%s" % (path, no, e, ln[:80]))
+    if base.edges is None and sum(r.get("layer_violations", 0) for r in base.files.values()) == 0:
+        base.edges = set()   # 确实没有层间违规；有违规却没有 edge 行才是旧格式
     return base
 
 
@@ -664,7 +766,66 @@ def contributors(key, snap, base):
     return out
 
 
-def compare(snap, base):
+def bare_name(key):
+    """「路径::名字」或「路径::名字#2」→ 名字。"""
+    return re.sub(r"#\d+$", "", key.split("::", 1)[-1])
+
+
+def compare_file_moves(rel, r, b):
+    """搬迁许可下的逐文件规则：新文件 ≤ MOVE_NEW_FILE_MAX_LINES；已有文件行数不许变长、各项指标不许变差。"""
+    out = []
+    if b is None:
+        if r["lines"] > MOVE_NEW_FILE_MAX_LINES:
+            out.append(Finding("WORSE", "file:" + rel, "搬迁产生的新文件 %s：%d 行 > 搬迁上限 %d" % (rel, r["lines"], MOVE_NEW_FILE_MAX_LINES),
+                               hints=("move", "force")))
+        return out
+    for k in FILE_FIELDS:
+        c, o = r.get(k, 0), b.get(k, 0)
+        if c > o:
+            out.append(Finding("WORSE", "file:" + rel, "%s：%s %d > 基线 %d（搬迁只许让已有文件变短、指标不许变差；往已有文件里搬东西不属于搬迁许可）" %
+                               (rel, "行数" if k == "lines" else k, c, o), hints=("move", "force")))
+        elif k == "lines" and c < o:
+            out.append(Finding("BETTER", "file:" + rel, "%s 变短了：%d 行 < 基线 %d 行" % (rel, c, o)))
+    return out
+
+
+def compare_fns_moves(snap, base):
+    """搬迁许可下的逐函数规则：原键还在的照旧（不许变长）；新文件里的 ≥100 行函数按限定名认领基线里「不再在原键」的同名函数。"""
+    fs = []
+    pool = defaultdict(list)    # 限定名 -> [[键, 基线行数, 是否已被认领]]
+    for key, o in sorted(base.fns.items()):
+        if key not in snap.fns:
+            pool[base.fn_q.get(key) or bare_name(key)].append([key, o, False])
+    for key in sorted(snap.fns):
+        n, o = snap.fns[key], base.fns.get(key)
+        if o is not None:
+            if n > o:
+                fs.append(Finding("WORSE", "fn:" + key, "函数 %s 变长了：%d 行 > 基线 %d 行" % (key, n, o), hints=("move", "force")))
+            elif n < o:
+                fs.append(Finding("BETTER", "fn:" + key, "函数 %s 变短了：%d 行 < 基线 %d 行" % (key, n, o)))
+            continue
+        if key.split("::", 1)[0] in base.files:
+            continue   # 已有文件里新冒出的 ≥100 行函数：由逐文件规则（fn_ge_100 / fn_max）报告
+        q = snap.fn_owner.get(key, bare_name(key))
+        cands = [c for c in pool.get(q, []) + (pool.get(bare_name(key), []) if q != bare_name(key) else []) if not c[2]]
+        fits = sorted((c for c in cands if c[1] >= n), key=lambda c: c[1])
+        if fits:
+            fits[0][2] = True
+        elif cands:
+            c = min(cands, key=lambda c: -c[1])
+            fs.append(Finding("WORSE", "fn:" + key, "函数 %s（限定名 %s）在搬迁后变长了：%d 行 > 搬迁前 %s 的 %d 行" % (key, q, n, c[0], c[1]),
+                              hints=("move", "force")))
+        else:
+            fs.append(Finding("WORSE", "fn:" + key, "新文件里出现了新的 ≥100 行函数 %s（%d 行，限定名 %s）：纯搬迁找不到它的来源" % (key, n, q),
+                              hints=("move", "force")))
+    for entries in pool.values():
+        for key, o, used in entries:
+            if not used:
+                fs.append(Finding("BETTER", "fn:" + key, "函数 %s 不再是 ≥100 行（缩短、改名或已删除）" % key))
+    return fs
+
+
+def compare(snap, base, moves=False):
     fs = []
     cur = snap.recs
 
@@ -684,6 +845,9 @@ def compare(snap, base):
         r = cur[rel]
         b = base.files.get(rel)
         info = snap.infos[rel]
+        if moves:
+            fs.extend(compare_file_moves(rel, r, b))
+            continue
         if b is None:   # 新文件：严格阈值
             if r["lines"] > STRICT["file_lines"]:
                 fs.append(Finding("WORSE", "file:" + rel, "新文件 %s：%d 行 > 严格阈值 %d" % (rel, r["lines"], STRICT["file_lines"]),
@@ -702,18 +866,21 @@ def compare(snap, base):
             fs.append(Finding("WORSE", "file:" + rel, "%s：≥100 行的函数 %d 个 > 基线 %d 个" % (rel, r["fn_ge_100"], b.get("fn_ge_100", 0)),
                               ["最长：" + top_functions(info, 100)], ("fn", "force")))
 
-    # 3. 逐函数（基线里的每个 ≥100 行函数不许变长）
-    for key in sorted(snap.fns):
-        n, o = snap.fns[key], base.fns.get(key)
-        if o is None:
-            continue
-        if n > o:
-            fs.append(Finding("WORSE", "fn:" + key, "函数 %s 变长了：%d 行 > 基线 %d 行" % (key, n, o), hints=("fn", "force")))
-        elif n < o:
-            fs.append(Finding("BETTER", "fn:" + key, "函数 %s 变短了：%d 行 < 基线 %d 行" % (key, n, o)))
-    for key in sorted(base.fns):
-        if key not in snap.fns:
-            fs.append(Finding("BETTER", "fn:" + key, "函数 %s 不再是 ≥100 行（缩短、改名或已删除）" % key))
+    # 3. 逐函数（基线里的每个 ≥100 行函数不许变长；搬迁许可下见 compare_fns_moves）
+    if moves:
+        fs.extend(compare_fns_moves(snap, base))
+    else:
+        for key in sorted(snap.fns):
+            n, o = snap.fns[key], base.fns.get(key)
+            if o is None:
+                continue
+            if n > o:
+                fs.append(Finding("WORSE", "fn:" + key, "函数 %s 变长了：%d 行 > 基线 %d 行" % (key, n, o), hints=("fn", "force")))
+            elif n < o:
+                fs.append(Finding("BETTER", "fn:" + key, "函数 %s 变短了：%d 行 < 基线 %d 行" % (key, n, o)))
+        for key in sorted(base.fns):
+            if key not in snap.fns:
+                fs.append(Finding("BETTER", "fn:" + key, "函数 %s 不再是 ≥100 行（缩短、改名或已删除）" % key))
 
     # 4. 死符号（按集合比较：新增的死符号会点名；符号换文件不算新增）
     cur_dead = set(snap.dead)
@@ -728,8 +895,11 @@ def compare(snap, base):
     # 5. 聚合指标
     cur_g = current_metrics(snap)
     base_g = aggregate(base.files, len(base.dead))
+    edge_mode = moves and base.edges is not None
     for key, mode in METRICS:
         if mode != "down" or key == "dead_toplevel_symbols":
+            continue
+        if edge_mode and key in LAYER_METRICS:
             continue
         c, o = cur_g[key], base_g[key]
         if c > o:
@@ -737,6 +907,11 @@ def compare(snap, base):
             fs.append(Finding("WORSE", key, "%s: %d > 基线 %d" % (key, c, o), contributors(key, snap, base), (hint, "force")))
         elif c < o:
             fs.append(Finding("BETTER", key, "%s: %d < 基线 %d" % (key, c, o)))
+    if edge_mode:
+        new_edges = sorted(snap.edge_set - base.edges)
+        if new_edges:
+            fs.append(Finding("WORSE", "layer_edges", "搬迁产生了新的层间依赖：%d 个（源层, 目标层, 类型）三元组不在基线里" % len(new_edges),
+                              ["%s -> %s  引用了 %s" % e for e in new_edges], ("move", "force")))
     return fs
 
 
@@ -876,7 +1051,45 @@ def cmd_report(args):
     return 0
 
 
+def run_move_only(allow):
+    """运行 check-move-only.py --worktree；返回 (退出码, 输出文本)。"""
+    script = os.path.join(ROOT, MOVE_ONLY_SCRIPT)
+    if not os.path.exists(script):
+        return 2, "找不到 %s" % MOVE_ONLY_SCRIPT
+    cmd = [sys.executable, script, "--repo", ROOT, "--worktree", "--require-changes"]
+    cmd.extend("--allow=" + a for a in allow)
+    try:
+        p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    except OSError as e:
+        return 2, "无法运行 %s：%s" % (MOVE_ONLY_SCRIPT, e)
+    return p.returncode, p.stdout.decode("utf-8", "replace").rstrip("\n")
+
+
+def move_permit(args):
+    """处理 --allow-moves / --allow。返回 (是否启用搬迁规则, 应立刻结束时的退出码或 None)。"""
+    allow = getattr(args, "allow", None) or []
+    if not getattr(args, "allow_moves", False):
+        if allow:
+            print("--allow 只能和 --allow-moves 一起用。")
+            return False, 2
+        return False, None
+    rc, out = run_move_only(allow)
+    print("== 搬迁许可：check-move-only.py --worktree ==")
+    print("\n".join("  " + ln if ln else "" for ln in out.split("\n")))
+    if rc == 2:
+        print("\n无法判定这批改动是不是纯搬迁（见上）：不启用搬迁许可。")
+        return False, 2
+    if rc != 0:
+        print("\n拒绝搬迁许可：这批改动不是纯搬迁（或没有待提交的搬迁）。搬迁与改动请分成两个提交；普通 check / update 不受影响。")
+        return False, 1
+    print("\n搬迁许可生效：按搬迁规则判定（见 `python3 scripts/ratchet.py --help` 的「搬迁许可」）。\n")
+    return True, None
+
+
 def cmd_check(args):
+    moves, early = move_permit(args)
+    if early is not None:
+        return early
     bpath, base = None, None
     try:
         bpath, base = load_baseline(args)
@@ -887,7 +1100,7 @@ def cmd_check(args):
         print("没有基线 %s：先运行 `python3 scripts/ratchet.py update` 生成并提交。" % args.baseline)
         return 2
     snap = measure(ROOT)
-    fs = compare(snap, base)
+    fs = compare(snap, base, moves)
     print_findings(fs)
     fails = [f for f in fs if f.level == "FAIL"]
     worse = [f for f in fs if f.level == "WORSE"]
@@ -898,21 +1111,29 @@ def cmd_check(args):
         print("\nratchet FAILED（%d 处变差，%d 处违反绝对规则）" % (len(worse), len(fails)))
         return 1
     if better:
-        print("\n数字变好了：运行 `python3 scripts/ratchet.py update` 并提交基线，把成果锁住。")
+        print("\n数字变好了：运行 `python3 scripts/ratchet.py update%s` 并提交基线，把成果锁住。" % (" --allow-moves" if moves else ""))
+    elif moves:
+        print("\n按搬迁规则没有变差：运行 `python3 scripts/ratchet.py update --allow-moves` 把基线更新为搬迁后的样子，与搬迁一起提交。")
     print("ratchet OK（%d 处改善待锁定）" % len(better))
     return 1 if (better and args.strict_improve) else 0
 
 
 def cmd_update(args):
+    moves, early = move_permit(args)
+    if early is not None:
+        return early
     try:
         bpath, base = load_baseline(args)
     except ValueError as e:
         print("基线读取失败：%s" % e)
         return 2
+    if moves and base is None:
+        print("搬迁许可需要现成的基线：先运行 `python3 scripts/ratchet.py update` 生成并提交。")
+        return 2
     snap = measure(ROOT)
     waivers = list(base.waivers) if base else []
     if base is not None:
-        fs = compare(snap, base)
+        fs = compare(snap, base, moves)
         fails = [f for f in fs if f.level == "FAIL"]
         worse = [f for f in fs if f.level == "WORSE"]
         better = [f for f in fs if f.level == "BETTER"]
@@ -972,6 +1193,13 @@ def cmd_docs(args):
     return 0
 
 
+def add_move_args(p):
+    p.add_argument("--allow-moves", action="store_true",
+                   help="搬迁许可：仅当 check-move-only.py --worktree 通过时按搬迁规则判定（见 --help 的「搬迁许可」）")
+    p.add_argument("--allow", action="append", metavar="REGEX",
+                   help="与 --allow-moves 连用，原样转给 check-move-only.py：放行搬迁带来的包装行（可重复）")
+
+
 def build_parser():
     ap = argparse.ArgumentParser(prog="ratchet.py", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd")
@@ -979,11 +1207,13 @@ def build_parser():
     p = sub.add_parser("check", help="与基线比较，变差退出 1")
     p.add_argument("--baseline", default=BASELINE_DEFAULT)
     p.add_argument("--strict-improve", action="store_true", help="有未锁定的改善也失败")
+    add_move_args(p)
     p.set_defaults(fn=cmd_check)
     p = sub.add_parser("update", help="把基线重写为当前值（只许变好）")
     p.add_argument("--baseline", default=BASELINE_DEFAULT)
     p.add_argument("--force", action="store_true", help="变差也写入（需要 --reason，会记 waiver）")
     p.add_argument("--reason", default="", help="--force 时必填：为什么允许变差")
+    add_move_args(p)
     p.set_defaults(fn=cmd_update)
     p = sub.add_parser("docs", help="检查 modules.md / architecture.md 里的行数 / 文件数")
     p.add_argument("--warn-only", action="store_true", help="只打印偏差，不失败")

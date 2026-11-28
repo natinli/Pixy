@@ -60,57 +60,68 @@ file	FlowVision/Sources/Views/Layout.swift	lines=318	fn_max=67	fn_ge_50=2	public
 file	FlowVision/Sources/Views/VideoPlayerControlsView.swift	lines=848	fn_max=217	fn_ge_50=1	fn_ge_100=1	fn_ge_200=1	globalVar=4	userdefaults=2	commented_code=5	commented_code_blocks=1
 file	FlowVision/Sources/WindowController+ToolbarBlend.swift	lines=133	fn_max=30	publicVar=2
 file	FlowVision/Sources/WindowController.swift	lines=2062	fn_max=441	fn_ge_50=9	fn_ge_100=3	fn_ge_200=2	globalVar=33	publicVar=100	fileDB_lock_unlock=8	lock_unlock=8	dispatch_main=3	userdefaults=16	commented_code=87	commented_code_blocks=10
-fn	FlowVision/Sources/AppDelegate.swift::applicationWillFinishLaunching	206
-fn	FlowVision/Sources/AppDelegate.swift::createNewWindow	106
-fn	FlowVision/Sources/AppDelegate.swift::menuNeedsUpdate	216
-fn	FlowVision/Sources/AppDelegate.swift::validateMenuItem	150
-fn	FlowVision/Sources/Common/DataModel.swift::expand	291
-fn	FlowVision/Sources/Common/DataModel.swift::rebuildSidebar	149
-fn	FlowVision/Sources/Common/ImageProcess.swift::createCompositeImage	243
-fn	FlowVision/Sources/Common/ImageProcess.swift::findImageURLs	162
-fn	FlowVision/Sources/Common/ImageProcess.swift::formatExifData	190
-fn	FlowVision/Sources/Common/ImageProcess.swift::getImageThumb	208
-fn	FlowVision/Sources/Common/ImageProcess.swift::getResizedImage	125
-fn	FlowVision/Sources/ViewController.swift::handleScrollWheel	122
-fn	FlowVision/Sources/ViewController.swift::setLoadThumbPriority	116
-fn	FlowVision/Sources/ViewController.swift::startBackgroundTaskThread	677
-fn	FlowVision/Sources/ViewController.swift::viewDidLoad	410
-fn	FlowVision/Sources/ViewControllerExtension/ArrowKeyLocate.swift::findClosestItem	236
-fn	FlowVision/Sources/ViewControllerExtension/EventHandler.swift::showCmdShiftGWindow	130
-fn	FlowVision/Sources/ViewControllerExtension/FileOperation.swift::handleDelete	162
-fn	FlowVision/Sources/ViewControllerExtension/FileOperation.swift::handleMove	288
-fn	FlowVision/Sources/ViewControllerExtension/FileOperation.swift::handlePaste	290
-fn	FlowVision/Sources/ViewControllerExtension/FileOperation.swift::handleRename	222
-fn	FlowVision/Sources/ViewControllerExtension/FileOperation.swift::mergeFolderByCopy	138
-fn	FlowVision/Sources/ViewControllerExtension/FileOperation.swift::mergeFolderByMove	145
-fn	FlowVision/Sources/ViewControllerExtension/FileSystem.swift::scanFiles	160
-fn	FlowVision/Sources/ViewControllerExtension/FileSystem.swift::switchDirByDirection	225
-fn	FlowVision/Sources/ViewControllerExtension/FileSystem.swift::switchFolder	244
-fn	FlowVision/Sources/ViewControllerExtension/FileSystem.swift::treeTraversal	500
-fn	FlowVision/Sources/ViewControllerExtension/KeyShortcut.swift::KeyShortcutManager	972
-fn	FlowVision/Sources/ViewControllerExtension/LargeImage.swift::changeLargeImage	347
-fn	FlowVision/Sources/ViewControllerExtension/LargeImage.swift::closeLargeImage	170
-fn	FlowVision/Sources/ViewControllerExtension/LargeImage.swift::locateLargeImage	119
-fn	FlowVision/Sources/ViewControllerExtension/LargeImage.swift::openLargeImage	102
-fn	FlowVision/Sources/ViewControllerExtension/LargeImage.swift::preloadLargeImage	111
-fn	FlowVision/Sources/ViewControllerExtension/Search.swift::performSearch	130
-fn	FlowVision/Sources/ViewControllerExtension/Search.swift::showSearchOverlay	154
-fn	FlowVision/Sources/ViewControllerExtension/WindowManagement.swift::adjustWindowToImageRatio	106
-fn	FlowVision/Sources/Views/CustomCollectionView.swift::addTaggingMenuItems	103
-fn	FlowVision/Sources/Views/CustomCollectionViewItem.swift::configureWithImage	142
-fn	FlowVision/Sources/Views/CustomCollectionViewItem.swift::generateTooltip	107
-fn	FlowVision/Sources/Views/CustomCollectionViewItem.swift::rightMouseUp	182
-fn	FlowVision/Sources/Views/CustomCollectionViewItem.swift::viewDidLoad	108
-fn	FlowVision/Sources/Views/CustomOutlineView.swift::menu	167
-fn	FlowVision/Sources/Views/CustomProfileView.swift::setupUI	129
-fn	FlowVision/Sources/Views/LargeImageView.swift::commonInit	113
-fn	FlowVision/Sources/Views/LargeImageView.swift::draw	114
-fn	FlowVision/Sources/Views/LargeImageView.swift::playVideo	182
-fn	FlowVision/Sources/Views/LargeImageView.swift::rightMouseUp	130
-fn	FlowVision/Sources/Views/VideoPlayerControlsView.swift::setupControls	217
-fn	FlowVision/Sources/WindowController.swift::showMoreMenu	261
-fn	FlowVision/Sources/WindowController.swift::showSortMenu	110
-fn	FlowVision/Sources/WindowController.swift::toolbar	441
+fn	FlowVision/Sources/AppDelegate.swift::applicationWillFinishLaunching	206	AppDelegate.applicationWillFinishLaunching
+fn	FlowVision/Sources/AppDelegate.swift::createNewWindow	106	AppDelegate.createNewWindow
+fn	FlowVision/Sources/AppDelegate.swift::menuNeedsUpdate	216	AppDelegate.menuNeedsUpdate
+fn	FlowVision/Sources/AppDelegate.swift::validateMenuItem	150	AppDelegate.validateMenuItem
+fn	FlowVision/Sources/Common/DataModel.swift::expand	291	TreeViewModel.expand
+fn	FlowVision/Sources/Common/DataModel.swift::rebuildSidebar	149	TreeViewModel.rebuildSidebar
+fn	FlowVision/Sources/Common/ImageProcess.swift::createCompositeImage	243	createCompositeImage
+fn	FlowVision/Sources/Common/ImageProcess.swift::findImageURLs	162	findImageURLs
+fn	FlowVision/Sources/Common/ImageProcess.swift::formatExifData	190	formatExifData
+fn	FlowVision/Sources/Common/ImageProcess.swift::getImageThumb	208	getImageThumb
+fn	FlowVision/Sources/Common/ImageProcess.swift::getResizedImage	125	getResizedImage
+fn	FlowVision/Sources/ViewController.swift::handleScrollWheel	122	ViewController.handleScrollWheel
+fn	FlowVision/Sources/ViewController.swift::setLoadThumbPriority	116	ViewController.setLoadThumbPriority
+fn	FlowVision/Sources/ViewController.swift::startBackgroundTaskThread	677	ViewController.startBackgroundTaskThread
+fn	FlowVision/Sources/ViewController.swift::viewDidLoad	410	ViewController.viewDidLoad
+fn	FlowVision/Sources/ViewControllerExtension/ArrowKeyLocate.swift::findClosestItem	236	ViewController.findClosestItem
+fn	FlowVision/Sources/ViewControllerExtension/EventHandler.swift::showCmdShiftGWindow	130	ViewController.showCmdShiftGWindow
+fn	FlowVision/Sources/ViewControllerExtension/FileOperation.swift::handleDelete	162	ViewController.handleDelete
+fn	FlowVision/Sources/ViewControllerExtension/FileOperation.swift::handleMove	288	ViewController.handleMove
+fn	FlowVision/Sources/ViewControllerExtension/FileOperation.swift::handlePaste	290	ViewController.handlePaste
+fn	FlowVision/Sources/ViewControllerExtension/FileOperation.swift::handleRename	222	ViewController.handleRename
+fn	FlowVision/Sources/ViewControllerExtension/FileOperation.swift::mergeFolderByCopy	138	ViewController.mergeFolderByCopy
+fn	FlowVision/Sources/ViewControllerExtension/FileOperation.swift::mergeFolderByMove	145	ViewController.mergeFolderByMove
+fn	FlowVision/Sources/ViewControllerExtension/FileSystem.swift::scanFiles	160	ViewController.scanFiles
+fn	FlowVision/Sources/ViewControllerExtension/FileSystem.swift::switchDirByDirection	225	ViewController.switchDirByDirection
+fn	FlowVision/Sources/ViewControllerExtension/FileSystem.swift::switchFolder	244	ViewController.switchFolder
+fn	FlowVision/Sources/ViewControllerExtension/FileSystem.swift::treeTraversal	500	ViewController.treeTraversal
+fn	FlowVision/Sources/ViewControllerExtension/KeyShortcut.swift::KeyShortcutManager	972	ViewController.KeyShortcutManager
+fn	FlowVision/Sources/ViewControllerExtension/LargeImage.swift::changeLargeImage	347	ViewController.changeLargeImage
+fn	FlowVision/Sources/ViewControllerExtension/LargeImage.swift::closeLargeImage	170	ViewController.closeLargeImage
+fn	FlowVision/Sources/ViewControllerExtension/LargeImage.swift::locateLargeImage	119	ViewController.locateLargeImage
+fn	FlowVision/Sources/ViewControllerExtension/LargeImage.swift::openLargeImage	102	ViewController.openLargeImage
+fn	FlowVision/Sources/ViewControllerExtension/LargeImage.swift::preloadLargeImage	111	ViewController.preloadLargeImage
+fn	FlowVision/Sources/ViewControllerExtension/Search.swift::performSearch	130	ViewController.performSearch
+fn	FlowVision/Sources/ViewControllerExtension/Search.swift::showSearchOverlay	154	ViewController.showSearchOverlay
+fn	FlowVision/Sources/ViewControllerExtension/WindowManagement.swift::adjustWindowToImageRatio	106	ViewController.adjustWindowToImageRatio
+fn	FlowVision/Sources/Views/CustomCollectionView.swift::addTaggingMenuItems	103	NSMenu.addTaggingMenuItems
+fn	FlowVision/Sources/Views/CustomCollectionViewItem.swift::configureWithImage	142	CustomCollectionViewItem.configureWithImage
+fn	FlowVision/Sources/Views/CustomCollectionViewItem.swift::generateTooltip	107	CustomCollectionViewItem.generateTooltip
+fn	FlowVision/Sources/Views/CustomCollectionViewItem.swift::rightMouseUp	182	CustomCollectionViewItem.rightMouseUp
+fn	FlowVision/Sources/Views/CustomCollectionViewItem.swift::viewDidLoad	108	CustomCollectionViewItem.viewDidLoad
+fn	FlowVision/Sources/Views/CustomOutlineView.swift::menu	167	CustomOutlineView.menu
+fn	FlowVision/Sources/Views/CustomProfileView.swift::setupUI	129	ProfileOptionsWindow.setupUI
+fn	FlowVision/Sources/Views/LargeImageView.swift::commonInit	113	LargeImageView.commonInit
+fn	FlowVision/Sources/Views/LargeImageView.swift::draw	114	ExifTextView.draw
+fn	FlowVision/Sources/Views/LargeImageView.swift::playVideo	182	LargeImageView.playVideo
+fn	FlowVision/Sources/Views/LargeImageView.swift::rightMouseUp	130	LargeImageView.rightMouseUp
+fn	FlowVision/Sources/Views/VideoPlayerControlsView.swift::setupControls	217	VideoPlayerControlsView.setupControls
+fn	FlowVision/Sources/WindowController.swift::showMoreMenu	261	WindowController.showMoreMenu
+fn	FlowVision/Sources/WindowController.swift::showSortMenu	110	WindowController.showSortMenu
+fn	FlowVision/Sources/WindowController.swift::toolbar	441	WindowController.toolbar
+edge	Common	AppRoot	ViewController
+edge	Common	Views	FavoritesPopoverViewController
+edge	SettingsViews	AppRoot	AppDelegate
+edge	SettingsViews	AppRoot	ViewController
+edge	VCExt	AppRoot	AppDelegate
+edge	VCExt	AppRoot	CustomProfile
+edge	VCExt	AppRoot	ViewController
+edge	VCExt	AppRoot	WindowController
+edge	Views	AppRoot	AppDelegate
+edge	Views	AppRoot	CustomProfile
+edge	Views	AppRoot	ViewController
 dead	func	captureSnapshotDeprecated
 dead	func	captureSnapshotDeprecated2
 dead	func	compressImage

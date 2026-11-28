@@ -6,6 +6,9 @@
 # 每个场景从同一份基础副本复制出一份全新目录，互不影响。真实仓库只被读取：开始前后各取一次指纹
 #（git status、基线 / 脚本 / 两份文档的哈希），不一致就失败。
 #
+# 副本是一个有「基础提交」的 git 仓库（提交用固定的假身份，并关闭用户 / 系统级 git 配置），这样搬迁许可
+# （update --allow-moves，内部调用 scripts/check-move-only.py --worktree 与 HEAD 比较）才有东西可比。
+#
 # 兼容 bash 3.2：没有关联数组 / mapfile / ${var,,}；变量名后紧跟中文或全角字符时一律写成 ${var}。
 # 判定输出用 case 通配而不是 grep 管道，避免 pipefail 下提前关闭管道的误判。
 #
@@ -24,6 +27,10 @@ command -v "$PY" >/dev/null 2>&1 || { echo "需要 python3（或用 PYTHON=... �
 
 TMP=$(mktemp -d /tmp/ratchet-test.XXXXXX)
 trap 'rm -rf "$TMP"' EXIT
+
+export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+export GIT_AUTHOR_NAME=ratchet-test GIT_AUTHOR_EMAIL=ratchet-test@example.invalid
+export GIT_COMMITTER_NAME=ratchet-test GIT_COMMITTER_EMAIL=ratchet-test@example.invalid
 
 TAB=$(printf '\t')
 PASS=0
@@ -63,8 +70,8 @@ for p in paths:
     os.makedirs(os.path.dirname(d), exist_ok=True)
     shutil.copyfile(os.path.join(src, p), d)
 PY
-# 有 git 就初始化成仓库（与真实使用一致）；没有也行，ratchet.py 会改为遍历目录
-(cd "$BASE" && git init -q) >/dev/null 2>&1 || true
+# 有 git 就初始化成仓库并做一个基础提交（与真实使用一致）；没有也行，ratchet.py 会改为遍历目录
+(cd "$BASE" && git init -q && git add -A && git commit -q -m base) >/dev/null 2>&1 || true
 
 W=""
 new_case() {   # new_case <名字>：从基础副本复制一份全新的工作区，W 指向它
@@ -452,7 +459,245 @@ assert_out "  点名文件" "RatchetDocsProbeFile.swift 存在，但文档里没
 assert_out "  同时发现文件总数 / 目录数对不上" "实际 61 个"
 
 # ==========================================================================================================
-echo "== 5. 真实仓库没被改动 =="
+echo "== 5. 搬迁许可：update / check --allow-moves =="
+
+# 搬迁工具：把一个函数（含紧邻的注释 / 属性行）从源文件原样剪出，放进目标文件。用 ratchet.py 自己的解析来定位函数范围。
+cat > "$TMP/mvtool.py" <<'PYMV'
+import os, sys
+args = sys.argv[1:]
+w, src, name, dst = args[:4]
+opts = args[4:]
+wrap = imp = None
+append = to_end = False
+i = 0
+while i < len(opts):
+    if opts[i] == "--wrap":
+        wrap = opts[i + 1]; i += 2
+    elif opts[i] == "--import":
+        imp = opts[i + 1]; i += 2
+    elif opts[i] == "--append":
+        append = True; i += 1
+    elif opts[i] == "--to-end":
+        to_end = True; i += 1
+    else:
+        raise SystemExit("bad option " + opts[i])
+sys.path.insert(0, os.path.join(w, "scripts"))
+import ratchet
+text = open(os.path.join(w, src), encoding="utf-8").read()
+code, _ = ratchet.strip_swift(text)
+c = [f for f in ratchet.find_functions(code) if f[0] == name]
+assert len(c) == 1, c
+_, s, e = c[0]
+lines = text.split("\n")
+while s > 1 and lines[s - 2].lstrip().startswith(("//", "@")):
+    s -= 1
+if to_end:
+    e = len(lines)
+    while lines[e - 1] == "":
+        e -= 1
+body = lines[s - 1:e]
+rest = lines[:s - 1] + lines[e:]
+open(os.path.join(w, src), "w", encoding="utf-8").write("\n".join(rest))
+dstp = os.path.join(w, dst)
+os.makedirs(os.path.dirname(dstp), exist_ok=True)
+block = ([wrap + " {"] if wrap else []) + body + (["}"] if wrap else [])
+if append:
+    open(dstp, "a", encoding="utf-8").write("\n" + "\n".join(block) + "\n")
+else:
+    hdr = ["//", "//  " + os.path.basename(dst), "//  FlowVision", "//", "", imp or "import Cocoa", ""]
+    open(dstp, "w", encoding="utf-8").write("\n".join(hdr + block) + "\n")
+PYMV
+mv_func() { "$PY" "$TMP/mvtool.py" "$W" "$@" || { echo "mvtool 失败：$*" >&2; exit 1; }; }
+
+IMG=FlowVision/Sources/Common/ImageProcess.swift
+COMPOSITE=FlowVision/Sources/Common/ImageComposite.swift
+
+new_case m_pure      # 纯搬迁：把 243 行的顶层函数搬进新文件
+mv_func "$IMG" createCompositeImage "$COMPOSITE"
+run check
+assert_rc "搬迁后普通 check 失败（新文件里的 243 行函数超过严格阈值）" 1
+assert_out "  点名新文件的函数阈值" "ImageComposite.swift：最长函数 243 行 > 严格阈值 80"
+B0=$(sha_of "$W/$BASELINE_REL")
+run update
+assert_rc "  普通 update 拒绝" 1
+assert_same_file "  基线没被改" "$W/$BASELINE_REL" "$B0"
+run check --allow-moves
+assert_rc "  check --allow-moves 预检通过" 0
+assert_out "  报搬迁许可生效" "搬迁许可生效"
+assert_out "  附上 check-move-only 的结论" "check-move-only: 通过"
+assert_out "  统计搬动的行（243 行里 36 个空行不计）" "搬动的行：207"
+assert_out "  提示下一步" "update --allow-moves"
+assert_same_file "  预检不写基线" "$W/$BASELINE_REL" "$B0"
+run update --allow-moves
+assert_rc "  update --allow-moves 成功" 0
+assert_out "  报告写入基线" "基线已写入"
+if grep -q "^fn${TAB}FlowVision/Sources/Common/ImageComposite.swift::createCompositeImage${TAB}243${TAB}createCompositeImage\$" "$W/$BASELINE_REL"; then ok "  基线里函数记到了新文件，带限定名"; else bad "  基线里没有新文件的函数行"; fi
+if grep -q "ImageProcess.swift::createCompositeImage" "$W/$BASELINE_REL"; then bad "  旧文件里的函数行还在"; else ok "  旧文件里的函数行没了"; fi
+if grep -q "^file${TAB}FlowVision/Sources/Common/ImageComposite.swift${TAB}lines=" "$W/$BASELINE_REL"; then ok "  新文件的 file 行写进了基线"; else bad "  基线里没有新文件的 file 行"; fi
+run check
+assert_rc "  之后不带任何参数的 check 通过" 0
+assert_out "  没有待锁定的改善" "ratchet OK（0 处改善待锁定）"
+run update
+assert_out "  再次普通 update 无需改动" "已经是最新"
+# 先搬后改：提交搬迁，再在新文件里加一行
+(cd "$W" && git add -A && git commit -q -m moved)
+run update --allow-moves
+assert_rc "  搬迁已提交、工作树干净时搬迁许可不能空手拿" 1
+assert_out "  说明要在提交之前用" "要在提交搬迁之前"
+"$PY" - "$W/$COMPOSITE" <<'PYGROW'
+import sys
+p = sys.argv[1]
+lines = open(p, encoding="utf-8").read().split("\n")
+i = next(n for n, l in enumerate(lines) if "func createCompositeImage" in l)
+lines.insert(i + 1, "    let ratchetGrow = 0")
+open(p, "w", encoding="utf-8").write("\n".join(lines))
+PYGROW
+run check
+assert_rc "先搬后改：搬迁提交之后在新文件里加一行，普通 check 失败" 1
+assert_out "  点名变长的函数" "ImageComposite.swift::createCompositeImage 变长了：244 行 > 基线 243 行"
+run update --allow-moves
+assert_rc "  这一改不是搬迁，搬迁许可拒绝" 1
+assert_out "  说明不是纯搬迁" "拒绝搬迁许可"
+
+new_case m_edit      # 搬迁里夹带一个逻辑改动（改一个字符）
+mv_func "$IMG" createCompositeImage "$COMPOSITE"
+"$PY" - "$W/$COMPOSITE" <<'PYEDIT'
+import sys
+p = sys.argv[1]
+s = open(p, encoding="utf-8").read()
+assert "return nil" in s
+open(p, "w", encoding="utf-8").write(s.replace("return nil", "return NIL", 1))
+PYEDIT
+B0=$(sha_of "$W/$BASELINE_REL")
+run update --allow-moves
+assert_rc "搬迁里改了一个字符：update --allow-moves 拒绝" 1
+assert_out "  说明搬迁许可被拒" "拒绝搬迁许可"
+assert_out "  附上 move-only 的差异行" "只在新增侧"
+assert_same_file "  基线没被改" "$W/$BASELINE_REL" "$B0"
+run check --allow-moves
+assert_rc "  check --allow-moves 同样拒绝" 1
+
+new_case m_ref       # 夹带新引用（--allow 让 move-only 放行，被棘轮的计数挡住）
+mv_func "$IMG" createCompositeImage "$COMPOSITE"
+printf 'let ratchetMoveRef = globalVar\n' >> "$W/$COMPOSITE"
+B0=$(sha_of "$W/$BASELINE_REL")
+run update --allow-moves
+assert_rc "搬迁时多出一行 globalVar 引用：move-only 先拒绝" 1
+run update --allow-moves --allow '^let ratchetMoveRef = globalVar$'
+assert_rc "  --allow 放行了那一行，棘轮仍因 globalVar 总数变多拒绝" 1
+assert_out "  move-only 部分是通过的" "check-move-only: 通过"
+assert_out "  点名 globalVar 变多" "globalVar: 457 > 基线 456"
+assert_same_file "  基线没被改" "$W/$BASELINE_REL" "$B0"
+
+new_case m_big       # 新文件超过 1200 行
+mv_func "$IMG" formatVideoMetadata FlowVision/Sources/Common/ImageMetadata.swift --to-end
+B0=$(sha_of "$W/$BASELINE_REL")
+run update --allow-moves
+assert_rc "纯搬迁但新文件超过 1200 行（同时多出一个 ≥1000 行的文件）" 1
+assert_out "  点名新文件" "ImageMetadata.swift"
+assert_out "  说明上限" "搬迁上限 1200"
+assert_same_file "  基线没被改" "$W/$BASELINE_REL" "$B0"
+new_case m_bigok     # 大块搬迁：新文件 <1000 行，里面还有 190 行的函数（按名字认领）
+mv_func "$IMG" convertExifData FlowVision/Sources/Common/ImageMetadata.swift --to-end
+run update --allow-moves
+assert_rc "同样是搬到文件末尾，新文件约 810 行、不增加 ≥1000 行文件数时成功" 0
+run check
+assert_rc "  之后普通 check 通过（新文件按已有文件规则：不许再变长）" 0
+append_line FlowVision/Sources/Common/ImageMetadata.swift '// 一行说明文字'
+run check
+assert_rc "  已搬出的大文件（>500 行）之后不许再长" 1
+
+new_case m_import    # 把含 import AppKit 的内容搬进 PixyCore：绝对规则不因搬迁豁免
+mv_func "$IMG" createCompositeImage Packages/PixyCore/Sources/PixyCore/Composite.swift --import "import AppKit"
+run update --allow-moves
+assert_rc "搬进 Packages/PixyCore/Sources 且 import AppKit" 1
+assert_out "  move-only 本身通过（import 行被忽略）" "check-move-only: 通过"
+assert_out "  FAIL 禁用 import" "FAIL    forbidden_imports"
+assert_out "  点名文件" "Packages/PixyCore/Sources/PixyCore/Composite.swift  import AppKit"
+run update --allow-moves --force --reason "测试"
+assert_rc "  --force 也不能豁免" 1
+run check --allow-moves
+assert_rc "  check --allow-moves 同样失败" 1
+
+new_case m_existing  # 往已有文件里搬东西：不属于搬迁许可
+mv_func "$IMG" rotationAngle FlowVision/Sources/Common/Enum.swift --append
+B0=$(sha_of "$W/$BASELINE_REL")
+run update --allow-moves
+assert_rc "把函数搬进已有的 Enum.swift" 1
+assert_out "  点名已有文件变长" "Enum.swift：行数"
+assert_same_file "  基线没被改" "$W/$BASELINE_REL" "$B0"
+
+new_case m_method    # 把方法搬进 extension（需要 --allow 放行外壳）
+mv_func FlowVision/Sources/ViewController.swift startBackgroundTaskThread FlowVision/Sources/ViewController+Background.swift --wrap "extension ViewController"
+run update --allow-moves
+assert_rc "方法搬进 extension：不放行外壳时被 move-only 拒绝" 1
+assert_out "  点名 extension 外壳" "extension ViewController {"
+run update --allow-moves --allow '^extension ViewController \{$' --allow '^\}$'
+assert_rc "  --allow 放行 extension 外壳与 }：搬迁许可生效" 0
+assert_out "  单独列出被放行的行" "被 --allow 放行的差异行"
+if grep -q "^fn${TAB}FlowVision/Sources/ViewController+Background.swift::startBackgroundTaskThread${TAB}677${TAB}ViewController.startBackgroundTaskThread\$" "$W/$BASELINE_REL"; then ok "  677 行的函数按「所属类型.名字」认领，记到新文件"; else bad "  基线里没有认领后的函数行"; fi
+run check
+assert_rc "  之后普通 check 通过" 0
+
+new_case m_layer_ok  # 方法搬进 ViewControllerExtension/ 里的新 extension 文件：三元组不变，不算新的层间依赖
+mv_func FlowVision/Sources/ViewController.swift startBackgroundTaskThread FlowVision/Sources/ViewControllerExtension/Background.swift --wrap "extension ViewController"
+run check --allow-moves --allow '^extension ViewController \{$' --allow '^\}$'
+assert_rc "搬进 VCExt 层的新文件（按文件计的 layer_violations 会 +1，但三元组集合不变）" 0
+run update --allow-moves --allow '^extension ViewController \{$' --allow '^\}$'
+assert_rc "  update 成功" 0
+run check
+assert_rc "  之后普通 check 通过" 0
+
+new_case m_layer_bad # 搬进更低层并产生新的层间依赖：拒绝
+mv_func FlowVision/Sources/AppDelegate.swift createNewWindow FlowVision/Sources/Common/AppWindows.swift --wrap "extension AppDelegate"
+run update --allow-moves --allow '^extension AppDelegate \{$' --allow '^\}$'
+assert_rc "把 AppDelegate 的方法搬进 Common 层（Common → AppRoot 出现新类型）" 1
+assert_out "  点名新的层间依赖" "搬迁产生了新的层间依赖"
+assert_out "  点名三元组" "Common -> AppRoot  引用了 AppDelegate"
+
+new_case m_oldfmt    # 旧格式基线（没有限定名列、没有 edge 行）仍可用
+"$PY" - "$W/$BASELINE_REL" <<'PYOLD'
+import sys
+p = sys.argv[1]
+out = []
+for ln in open(p, encoding="utf-8").read().split("\n"):
+    if ln.startswith("edge\t"):
+        continue
+    if ln.startswith("fn\t"):
+        ln = "\t".join(ln.split("\t")[:3])
+    out.append(ln)
+open(p, "w", encoding="utf-8").write("\n".join(out))
+PYOLD
+run check
+assert_rc "旧格式基线：普通 check 照常通过" 0
+mv_func "$IMG" createCompositeImage "$COMPOSITE"
+run check --allow-moves
+assert_rc "  旧格式基线 + 搬迁：按裸函数名认领，层间指标退回按文件计数" 0
+run update --allow-moves
+assert_rc "  update --allow-moves 成功并升级基线格式" 0
+if grep -q "^edge${TAB}" "$W/$BASELINE_REL"; then ok "  新基线带 edge 行"; else bad "  新基线没有 edge 行"; fi
+
+new_case m_args
+run check --allow '^x$'
+assert_rc "--allow 不带 --allow-moves" 2
+run update --allow '^x$'
+assert_rc "  update 同样" 2
+new_case m_nogit
+rm -rf "$W/.git"
+mv_func "$IMG" createCompositeImage "$COMPOSITE"
+B0=$(sha_of "$W/$BASELINE_REL")
+run update --allow-moves
+assert_rc "没有 git 仓库时搬迁许可无法判定" 2
+assert_out "  说明无法判定" "无法判定"
+assert_same_file "  基线没被改" "$W/$BASELINE_REL" "$B0"
+new_case m_nobase
+rm -f "$W/$BASELINE_REL"
+mv_func "$IMG" createCompositeImage "$COMPOSITE"
+run update --allow-moves
+assert_rc "没有基线时 update --allow-moves 要求先生成基线" 2
+
+# ==========================================================================================================
+echo "== 6. 真实仓库没被改动 =="
 FP_AFTER=$(fingerprint)
 if [ "$FP_BEFORE" = "$FP_AFTER" ]; then ok "真实仓库的 git status、基线、脚本、文档在测试前后一致"; else bad "真实仓库被改动了"; fi
 
