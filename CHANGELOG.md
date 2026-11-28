@@ -6,6 +6,18 @@
 
 ## [Fork] 未发布
 
+### 内部：P0 安全网的对抗式复核（修复会「误放行」的几处）
+
+对 P0 的五样守门员（棘轮、move-only 校验、bundle 清单、偏好 key 冻结、特征化测试）做了一轮对抗式复核：专门构造「它会说 OK、其实不 OK」的改动逐个实测，**只改脚本、测试与文档，没有改任何应用代码**。修了这些会漏掉的写法：
+
+- **棘轮**：`static func <` 这类运算符函数不算函数（`SortKey.<` 的 139 行一直没被数进 ≥100 行的函数，现在 `fn_ge_100` 是 52；对照 `swiftc -frontend -dump-parse` 的函数范围，≥50 / ≥100 / ≥200 行的个数完全一致）；字符串插值 `"\(globalVar.x)"` 里的代码被当成字符串抹掉、不计数（现在算，顺带少了一个只在插值里被引用的「死符号」误判）；`fileDB.lock ()` / 换行的 `.unlock()` / `fileDB?.lock()` 躲得过计数；放在 `FlowVision/Sources`、`Packages/*/Sources`、`PixyTests`、`Packages/*/Tests` 之外的 `.swift` 完全不被度量（新增 `unmeasured_swift_files` 必须为 0）；新增 `fileDB_db` 计数（对 `fileDB.db` 的直接访问，现有 91 处，P5 收口的目标是 0）；新增逐文件的「≥100 行函数总行数」上限（给 677 行的函数改个名字再长 30 行，原来的逐函数上限认不出来，还会被报成「改善」）；`PixyCore` 的禁用 import 表列不全（WebKit / PDFKit / Quartz / MetalKit 会连带 import AppKit），加了允许清单；基线里残留合并冲突标记时给出恢复办法。
+- **move-only 校验**：同一文件里原样相同的行既被删又被加（文件内重排、把语句挪进别的函数、闭合花括号移位）通过时会单独点名，提醒用 `--color-moved` 核对；`--allow` 改成整行匹配（`extension Foo` 不再放行 `extension Foo { evil() }`）；`import X; 别的代码` 不再被整行当成 import 忽略。
+- **偏好 key 冻结**：`self.defaults.set`、别处声明的 `UserDefaults.standard` 别名、`UserDefaults(suiteName:)?.set`、`UserDefaults.init(suiteName:)`、形参 / 属性类型里的 `UserDefaults`、KVO、`SomeEnum.x.rawValue` 做 key 这些写法都曾悄悄漏过，现在要么识别、要么报「无法追踪的位置」（fail-closed；P6 的 `SettingsStore` 注入 `defaults` 时在 `INJECTED_RECEIVERS` 登记）；`prefs-snapshot.sh diff` 对嵌套字典的键顺序不再敏感。
+- **CI**：`ci.yml` 补跑 `test-check-move-only.sh` 与 `test-check-bundle-manifest.sh`（门禁脚本自己悄悄退化比没有门禁更糟）。
+- **文档**：bundle 清单的说法从「证明没有改产物」收窄成「文件集合与资源」（它看不见代码）；把棘轮「基线是自证的」「未锁定的改善可以被花掉」「别名只算一次」「超长闭包 / 计算属性不算函数」这些已知盲区写进 `build.md`。
+
+**用户可见行为不变，没有改任何应用代码。**
+
 ### 内部：偏好前后对比与文件数据库的特征化测试（P0 安全网的最后一块）
 
 为后面「设置收进 `SettingsStore`」「文件数据库加锁收口」准备「改完行为没变」的证明，**只新增脚本、测试与文档，没有改任何应用代码**：
@@ -31,7 +43,7 @@
 
 ### 内部：结构棘轮 `scripts/ratchet.py`（只许变好、不许变坏的结构指标检查）
 
-Pixy 是单一 app target，编译器管不到「文件多长、谁用了谁」，巨型文件与全局状态只会越积越多。现在 `python3 scripts/ratchet.py check` 把能数的东西数出来，与提交进仓库的基线 `scripts/ratchet-baseline.txt` 比，**不变或变好通过，变差失败**：文件与函数长度（HEAD：最大文件 2948 行、≥1000 行文件 10 个、≥100 行函数 51 个）、`globalVar` 456 / `publicVar` 952 / 服务定位器 215 处引用、`fileDB.lock()/unlock()` 193 处、`UserDefaults.standard` 173 处、注释掉的代码 872 行、TODO 14、层间引用 34 处、死的顶层符号候选 23 个等；新文件走严格阈值（≤500 行、最长函数 ≤80 行）；`PixyCore` 等包路径里禁用 `import AppKit` 等系统框架（包目前不存在，规则已预先生效）。`update` 只许基线变好，确属必要才 `--force --reason`（在基线里留 waiver 记录）；`docs` 检查 `modules.md` / `architecture.md` 里的行数、文件数与实际的偏差（先把 9 处旧数字改正，现在为 0）。接进 `ci.yml`（ubuntu，不占 macOS 配额，全工程约 0.5 秒），自带回归测试 `scripts/test-ratchet.sh`（在 /tmp 临时副本里制造违规与改善、改错文档数字，109 条断言覆盖每一种的反应）。
+Pixy 是单一 app target，编译器管不到「文件多长、谁用了谁」，巨型文件与全局状态只会越积越多。现在 `python3 scripts/ratchet.py check` 把能数的东西数出来，与提交进仓库的基线 `scripts/ratchet-baseline.txt` 比，**不变或变好通过，变差失败**：文件与函数长度（HEAD：最大文件 2948 行、≥1000 行文件 10 个、≥100 行函数 52 个，含 `SortKey.<` 的 139 行运算符函数）、`globalVar` 456 / `publicVar` 952 / 服务定位器 215 处引用、`fileDB.lock()/unlock()` 193 处、`UserDefaults.standard` 173 处、注释掉的代码 872 行、TODO 14、层间引用 34 处、死的顶层符号候选 22 个等；新文件走严格阈值（≤500 行、最长函数 ≤80 行）；`PixyCore` 等包路径里禁用 `import AppKit` 等系统框架（包目前不存在，规则已预先生效）。`update` 只许基线变好，确属必要才 `--force --reason`（在基线里留 waiver 记录）；`docs` 检查 `modules.md` / `architecture.md` 里的行数、文件数与实际的偏差（先把 9 处旧数字改正，现在为 0）。接进 `ci.yml`（ubuntu，不占 macOS 配额，全工程约 0.5 秒），自带回归测试 `scripts/test-ratchet.sh`（在 /tmp 临时副本里制造违规与改善、改错文档数字，200 多条断言覆盖每一种的反应）。
 
 **用户可见行为不变，没有改任何应用代码。** 局限：这是行级 / 括号配对的启发式，不是 SwiftSyntax——层间依赖只看写出来的类型名、死符号只是候选（不识别 `#selector` / storyboard）、注释掉的代码有误报；误判进基线、不阻塞，只保证「不再变多」。基线按文件逐行记录、没有全局汇总行，并行改不同文件不会冲突；用法见 [docs/dev/build.md](docs/dev/build.md#棘轮检查结构只许变好)。
 

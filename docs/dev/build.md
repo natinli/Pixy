@@ -143,7 +143,7 @@ CI 分成两个工作流，区别在于要不要占用 macOS runner：
 
 | 工作流 | runner | 触发 | 跑什么 |
 |---|---|---|---|
-| `.github/workflows/ci.yml`（CI checks） | `ubuntu-latest` | 每次 push / PR | `check-public-hygiene.sh`、`check-dependency-notices.sh`、`check-localization.py`、`ratchet.py check`、`ratchet.py docs`、`test-ratchet.sh`（见[棘轮检查](#棘轮检查结构只许变好)）、`check-prefs-keys.py`、`test-check-prefs-keys.sh`（见[设置与偏好的前后对比](#设置与偏好的前后对比v9)） |
+| `.github/workflows/ci.yml`（CI checks） | `ubuntu-latest` | 每次 push / PR | `check-public-hygiene.sh`、`check-dependency-notices.sh`、`check-localization.py`、`ratchet.py check`、`ratchet.py docs`、`test-ratchet.sh`（见[棘轮检查](#棘轮检查结构只许变好)）、`check-prefs-keys.py`、`test-check-prefs-keys.sh`（见[设置与偏好的前后对比](#设置与偏好的前后对比v9)）、`test-check-move-only.sh`、`test-check-bundle-manifest.sh`（见[搬迁校验](#搬迁校验move-only)与[Release bundle 清单](#release-bundle-清单)；`test-prefs-snapshot.sh` 要 macOS 的 `defaults`，不进 ubuntu） |
 | `.github/workflows/ci-build.yml`（CI build） | `macos-15` | push / PR，但 `paths-ignore` 掉 `docs/**`、`**.md`、`.trellis/**` | bootstrap 依赖 + `xcodebuild` Release 构建 + 上传产物 + Debug 配置下的 `xcodebuild test` |
 
 **为什么拆开**：macOS arm64 runner 配额紧张时，作业会排队约 15 分钟后直接以 `The job was not acquired by Runner of type hosted` 失败——这不是代码问题。而本仓库绝大多数提交是文档，没必要为此占用 macOS 配额。卫生检查反而**不能**跳过文档改动（敏感信息最常出现在文档与日志里），所以它单独放在 ubuntu 上，对任何改动都跑。
@@ -227,15 +227,15 @@ bash scripts/test-ratchet.sh          # 脚本自己的回归测试（在 /tmp �
 
 | 方式 | 指标 | 规则 |
 |---|---|---|
-| `down` 棘轮 | 最大文件行数、≥1000 / ≥2000 行文件数、≥50 / ≥100 / ≥200 行函数数、最长函数、`globalVar`、`publicVar`、服务定位器（`getMainViewController(` 等）、`fileDB.lock()/unlock()`、全部 `.lock()/.unlock()`、`NSLock` / `DispatchSemaphore` / `NSCondition` / `Thread(`、`DispatchQueue.main` / 其它队列、`UserDefaults.standard`、`try!` / `as!` / `print(`、TODO、注释掉的代码行与块、层间违规、死的顶层符号 | 全工程只许不变或变小 |
-| `zero` 必须为 0 | 包路径（`Packages/*/Sources`）里的禁用 import（`PixyCore` 不许 `import AppKit` 等，编译器管不到系统框架）、同步文件夹根里的杂散文件与重名文件 | 没有基线、`update --force` 也不能豁免 |
+| `down` 棘轮 | 最大文件行数、≥1000 / ≥2000 行文件数、≥50 / ≥100 / ≥200 行函数数、≥100 行函数的总行数（给函数改个名字再让它长大，按「文件::函数名」记的逐函数上限认不出来，总行数认得出来）、最长函数、`globalVar`、`publicVar`、服务定位器（`getMainViewController(` 等）、`fileDB.lock()/unlock()`、`fileDB.db` 直接访问（91 处；P5 收口的目标是 0）、全部 `.lock()/.unlock()`、`NSLock` / `DispatchSemaphore` / `NSCondition` / `Thread(`、`DispatchQueue.main` / 其它队列、`UserDefaults.standard`、`try!` / `as!` / `print(`、TODO、注释掉的代码行与块、层间违规、死的顶层符号 | 全工程只许不变或变小 |
+| `zero` 必须为 0 | 包路径（`Packages/*/Sources`）里的禁用 import（`PixyCore` 不许 `import AppKit` 等，编译器管不到系统框架；另有**允许清单**：`PixyCore` 只许 import Foundation / CoreFoundation / CoreGraphics / ImageIO / Dispatch / os / Darwin / BTree / UniformTypeIdentifiers，因为 WebKit、PDFKit、Quartz、MetalKit……会连带 import AppKit，禁用表列不全；清单在 `scripts/ratchet.py` 的 `ALLOWED_IMPORTS`，确需新增要在提交里说明）、同步文件夹根里的杂散文件与重名文件、**不在被度量的根里的 `.swift`**（`unmeasured_swift_files`：放在 `FlowVision/Sources`、`Packages/*/Sources`、`PixyTests`、`Packages/*/Tests` 之外的 Swift 代码躲得过全部指标，所以必须为 0；`Packages/*/Package.swift` 除外） | 没有基线、`update --force` 也不能豁免 |
 | `info` 仅显示 | 文件数、总行数、函数数 | — |
 
 另有逐文件规则：**已有文件的行数不得超过 `max(基线行数, 500)`**（超过 500 行的文件不许再变长，≤500 行的文件最多长到 500 行）；每个文件的 ≥100 行函数个数不许增加，基线里每个 ≥100 行的函数不许变长。**新文件**（不在基线里的 `FlowVision/Sources/**/*.swift`）走严格阈值：≤500 行、最长函数 ≤80 行。阈值与层表、禁用 import 表都在 `scripts/ratchet.py` 顶部的常量里，改规则要在同一提交里说明理由。
 
 **什么时候跑 `update`**：改动后 `check` 通过且出现 `BETTER`（比如删掉了死代码、缩短了函数），就运行 `update` 并把基线一起提交，把成果锁住。`update` 只在没有任何变差时才写；有变差（包括新文件超过严格阈值）就拒绝并列出原因，基线一个字节都不动。确属必要（例如拆分巨型文件时新文件超过阈值）才用 `update --force --reason '原因'`：变差也写入，并在基线里追加 `waiver` 行（日期、指标、增量、原因），`check` 每次会提示豁免记录条数，评审时要看一眼。
 
-**基线文件**：`scripts/ratchet-baseline.txt`，一个事实一行、按路径排序、tab 分隔——`file` 行（每个生产文件：行数、最长函数、≥50 / 100 / 200 行函数数，以及非零的各项计数）、`fn` 行（每个 ≥100 行的函数：`路径::函数名`、行数、限定名「所属类型.函数名」，限定名供搬迁许可跨文件认领）、`edge` 行（层间违规的去重三元组：源层、目标层、类型名，供搬迁许可判定）、`dead` 行（每个死符号候选）、`waiver` 行。**没有全局汇总行**：全局数字由 `check` 按文件聚合得出，所以并行修改不同文件的人不会在基线里撞同一行。真撞上（合并冲突）时取任一边，再跑一次 `update` 即可。
+**基线文件**：`scripts/ratchet-baseline.txt`，一个事实一行、按路径排序、tab 分隔——`file` 行（每个生产文件：行数、最长函数、≥50 / 100 / 200 行函数数，以及非零的各项计数）、`fn` 行（每个 ≥100 行的函数：`路径::函数名`、行数、限定名「所属类型.函数名」，限定名供搬迁许可跨文件认领）、`edge` 行（层间违规的去重三元组：源层、目标层、类型名，供搬迁许可判定）、`dead` 行（每个死符号候选）、`waiver` 行。**没有全局汇总行**：全局数字由 `check` 按文件聚合得出，所以并行修改不同文件的人不会在基线里撞同一行。真撞上（合并冲突）时：`git checkout --ours scripts/ratchet-baseline.txt`（或 `--theirs`）取一边，再跑 `check`；通过就跑 `update` 锁定，不通过说明两边的改动叠加后变差了——改代码，不要 `--force`（基线里残留冲突标记时 `check` / `update` 会退出 2 并给出这条提示）。
 
 ### 搬迁提交（拆巨型文件、把代码搬进包）
 
@@ -260,7 +260,10 @@ python3 scripts/ratchet.py check                                                
 **搬迁许可的局限**：move-only 只证明「没有新增 / 删除 / 修改的代码行」（见下一节的局限），不证明语义等价；放行靠的是编译 + 测试 + 评审看 diff。「先搬后改」分成两个提交没有被绕过：改的那个提交按普通规则（函数不许变长、计数不许变多）检查，move-only 对它必然失败，拿不到搬迁许可；但普通规则看不见「指标不变的逻辑改动」，那只能靠评审与测试。
 
 **局限**（启发式指标的误判会进基线、不阻塞，只保证「不再变多」）：
-- 函数是「去注释 / 字符串 + 括号配对」解析的，不是 SwiftSyntax；闭包、计算属性、`subscript` 不算函数。
+- 函数是「去注释 / 字符串 + 括号配对」解析的，不是 SwiftSyntax（对照 `swiftc -frontend -dump-parse` 的结果：只差运算符函数，已补上；`static func <` 这类运算符函数也算函数——`SortKey.<` 的 139 行曾经漏数）；闭包、计算属性、`subscript` 不算函数，所以「写成一个超长闭包 / 计算属性」躲得过函数长度指标，只受文件行数上限约束。
+- `globalVar` / `publicVar` / `UserDefaults.standard` 等是按「名字出现次数」数的：`let gv = globalVar` 之后用 `gv.x` 不再计数（别名只算一次）；`fileDB.lock()` 的写法容忍空白 / 换行 / `?.`；`os_unfair_lock`、`OperationQueue`、`DispatchGroup` 这类别的同步原语没有计数。别名与新同步原语靠评审与 P5 的 `lock/unlock` 收口（编译器证明）兜底。
+- **基线是自证的**：CI 的 `check` 拿提交里的基线来比，同一个提交里把基线改松（手改 `scripts/ratchet-baseline.txt` 的数字）CI 不会发现；正规的豁免是 `update --force --reason`（留 `waiver` 行）。评审看基线文件的 diff 时要盯：数字只许变小、`waiver` 行的增减。
+- 改善不锁进基线也能通过（只提示去 `update`），之后别处新增的同类债务可以「花掉」那份未锁定的改善；想堵上就用 `check --strict-improve`（CI 目前没开）。
 - 层间依赖只看低层文件是否写出了「在更高层声明的、全工程唯一的类型名」（层序：`PixyCore` < `Common` < `Views` < `ViewControllerExtension` = `SettingsViews` < 根级），看不到推断出来的对象（所以另有 `globalVar` / `publicVar` / 服务定位器计数补），也不识别 `typealias` / 泛型实参。
 - 死符号 = 顶层声明名在全工程（含测试）里只出现 1 次，不处理 `#selector` / storyboard / 反射，只是候选；新增的候选会被点名，确认是误判才用 `update --force`。
 - 注释掉的代码是行级正则启发式，会有误报，只用来「不许增加」，不能和别的口径的数字对账。
@@ -279,21 +282,21 @@ python3 scripts/check-move-only.py --worktree --allow '^extension Foo \{$' --all
 
 - **范围**：默认只看 `FlowVision/Sources` 与 `Packages/*/Sources` 下的 `.swift`（`--paths` 覆盖，每一段可含通配）；其它文件的改动、二进制文件的改动被忽略。
 - **归一化**：去首尾空白，行内连续空白折叠（双引号字符串里的内容原样保留）；忽略空行、`import` 行、`// MARK:` 行、文件头注释块（Xcode 模板的空 `//`、文件名、项目名、`Created by`）；声明行里的访问级别关键字（`private` `fileprivate` `internal` `public` `open` `package`，含 `private(set)`）被去掉，所以只加 / 只去 `public` 算同一行。**普通注释和代码一律不忽略。**
-- **`--allow REGEX`**：放行搬迁带来的额外行（`extension Foo {` 外壳与对应的 `}`、`public init` 之类）；匹配归一化后的行或折叠空白后的原行，删除侧和新增侧都适用；能匹配空串或随便一行的正则（如 `.*`、`.`）会被拒绝。被放行的行在输出里**单独列出**（按正则分类计数，带文件与行号），评审时核对数量是否合理（N 个外壳对应 N 个 `}`）。
+- **`--allow REGEX`**：放行搬迁带来的额外行（`extension Foo {` 外壳与对应的 `}`、`public init` 之类）；**整行匹配**（fullmatch，`extension Foo` 不会放行 `extension Foo { evil() }`），对象是归一化后的行或折叠空白后的原行，删除侧和新增侧都适用；能匹配空串或随便一行的正则（如 `.*`、`.`）会被拒绝。被放行的行在输出里**单独列出**（按正则分类计数，带文件与行号），评审时核对数量是否合理（N 个外壳对应 N 个 `}`）。
 - **输出**：通过 / 不通过；涉及的文件、搬动的行数、忽略的各类行数；不通过时列出「只在删除侧」「只在新增侧」的行（带文件与行号，默认各列 20 条，`--limit N` / `--all` 调整）。退出码：0 通过，1 不通过，2 用法 / 环境错误。
 
-**局限**：这是行的多重集合比较，**不是语义等价证明**——它看不见顺序：同一文件里两行对调、把一行搬进另一个函数 / 另一个 `if` 里、改掉多行字符串里的相对缩进，都会通过。所以它只是门禁的一半：搬迁提交仍要编译 + 跑测试，并用 `git diff --color-moved=dimmed-zebra` 看一眼被搬走的块是否整块连续、落点是否合理。`--allow` 是评审要盯的口子。
+**局限**：这是行的多重集合比较，**不是语义等价证明**——它看不见顺序：同一文件里两行对调、把一行搬进另一个函数 / 另一个 `if` 里、闭合花括号移位（语句逃出 `if`，编译照样通过）、改掉多行字符串里的相对缩进，都会通过。对前几类，输出会单独点名「原样相同的行既被删除又被新增」的文件——纯搬迁里被搬走的文件只有删除、落点文件只有新增，不会出现这种文件，出现了就用 `git diff --color-moved=dimmed-zebra` 逐个看。归一化还会把 `private` → `public`、`class` → `open class`、`import AppKit` → `import SwiftUI` 当成同一行：搬迁必然要放宽访问级别、增删 import，可继承性 / 重载解析的变化由编译与测试兜底，包里的禁用 import 由棘轮拦。只看 `.swift`：同一提交里改了别的文件（pbxproj、plist、xcstrings……）它不管；**默认范围不含测试**（`PixyTests`、`Packages/*/Tests`），搬测试文件时加 `--paths PixyTests 'Packages/*/Tests'`。所以它只是门禁的一半：搬迁提交仍要编译 + 跑测试，并用 `git diff --color-moved=dimmed-zebra` 看一眼被搬走的块是否整块连续、落点是否合理。`--allow` 是评审要盯的口子。
 
 ## Release bundle 清单
 
-`scripts/check-bundle-manifest.sh` 把 `Pixy.app` 的文件清单、资源哈希、`Info.plist` 键值固化成一份确定性的文本，再逐项比较，用来证明「结构改动（同步文件夹迁移、搬进包……）没有改产物」。只用 macOS 自带工具（`lipo`、`assetutil`）与 python3 标准库，输出与 `LANG` 无关；回归测试 `bash scripts/test-check-bundle-manifest.sh`。
+`scripts/check-bundle-manifest.sh` 把 `Pixy.app` 的文件清单、资源哈希、`Info.plist` 键值固化成一份确定性的文本，再逐项比较，用来证明「结构改动（同步文件夹迁移、搬进包……）没有改产物的文件集合与资源」（它看不见代码：Mach-O 内容不在清单里，「代码没变」要靠 move-only 校验 + 编译 + 测试 + 界面回归）。只用 macOS 自带工具（`lipo`、`assetutil`）与 python3 标准库，输出与 `LANG` 无关；回归测试 `bash scripts/test-check-bundle-manifest.sh`。
 
 ```bash
 scripts/check-bundle-manifest.sh generate <Pixy.app> > /tmp/before.txt     # 清单输出到 stdout
 scripts/check-bundle-manifest.sh compare <A> <B> [--ignore-plist-key KEY]...  # A / B 可以是 .app 目录或清单文件；一致 0，有差异 1，用法错误 2
 ```
 
-**标准流程**（每次结构改动前后各一份，**清单不要提交进仓库**）：① 改动前构建 Release（命令见上面「构建步骤」；与 `scripts/release.sh --unsigned` 同参数），`generate` 到 `/tmp/before.txt`；② 做结构改动，重新构建 Release（到另一个 DerivedData 目录或覆盖原目录）；③ `compare /tmp/before.txt <新产物>`，一致才算「产物没变」；有意的变化（版本号 / build 号）用 `--ignore-plist-key CFBundleVersion` 等排除。
+**标准流程**（每次结构改动前后各一份，**清单不要提交进仓库**）：① 改动前构建 Release（命令见上面「构建步骤」；与 `scripts/release.sh --unsigned` 同参数），`generate` 到 `/tmp/before.txt`；② 做结构改动，重新构建 Release（到另一个 DerivedData 目录或覆盖原目录）；③ `compare /tmp/before.txt <新产物>`，一致才算「文件集合与资源没变」；有意的变化（版本号 / build 号）用 `--ignore-plist-key CFBundleVersion` 等排除。
 
 **清单里记什么**（每行：相对路径、标记、字段；按字节序排序）：`D` 目录；`L` 符号链接及其目标（不跟随，符号链接环不会卡住）；`F` 普通文件，按类型记——非 Mach-O 的资源（`.strings`、xib 编译出的 `.nib`、`.json`、图片……）记内容 sha256；Mach-O 可执行与动态库**只记架构**（`lipo -archs`，没有 `lipo` 时读头部），不记内容（每次构建都变）；`Info.plist` 不记哈希，展开成键路径 = 值（排序）；`*.car` 记 `assetutil -I` 去掉 `Timestamp` 行后的哈希；`_CodeSignature` 里的文件只记存在；没权限读的文件只记错误名；`K` 是 `Contents/Frameworks` 下的全部条目名。`.DS_Store` 不记。
 
@@ -312,9 +315,11 @@ scripts/check-bundle-manifest.sh compare <A> <B> [--ignore-plist-key KEY]...  # 
 
 **冻结清单** `docs/dev/settings-keys.txt`：固定 key 按字节序一行一个（带 `# 类型；默认值；备注`），末尾 `# dynamic prefixes` 段是动态键族前缀（`CustomStyle_v2_`、`videoPosition_`）。HEAD 上是 **67 个固定 key + 2 个前缀**；研究 `state-and-settings.md` §3.2 数的 76 个多出的 9 个是 `CustomStyle_v2_1…9` 九个槽位，源码里它们是 `"CustomStyle_v2_" + 按键` 拼出来的，不是字面量，所以归在前缀名下。新增 / 改名 / 删除 key 是用户可见的外部契约变更，需要评审，并在同一提交里更新清单。
 
-**`check-prefs-keys.py`**（python3 标准库，3.9 与 ubuntu 都能跑，约 0.1 秒）：去注释、屏蔽字符串内容后提取 `UserDefaults.standard.<方法>(… forKey: <key>)`、局部变量持有 `UserDefaults.standard`（`let defaults = …`）后的调用、`UserDefaults(suiteName:)` 变量、包装函数 `saveToUserDefaults(withKey:)` / `loadFromUserDefaults(withKey:)` 的调用点、`persistentDomain(…)?["key"]` 下标；key 可以是字符串字面量、`"前缀" + 变量` / `"前缀\(变量)"`（识别成前缀）、对 `static let x = "字面量"` 常量的引用，P6 之后还有 `SettingsKey` 枚举的 `case` / `…Prefix` 常量与 `.成员` 实参。失败时列出「源码有清单无」（`NEW`，带 文件:行）、「清单有源码无」（`GONE`，带清单行号）、无法静态解析的表达式（`???`）、尚未支持的写法（`register(defaults:)`、`@AppStorage` 等，先扩展脚本再放行）。附加选项：`--list` 打印提取到的全部 key，`--dump-freeze` 打印清单解析结果，`--root` / `--freeze` 指向别的副本；回归测试 `bash scripts/test-check-prefs-keys.sh`（87 条断言，在 `/tmp` 的源码副本里新增 / 删除 / 改一个字符 / 注释与字符串里的相似文字 / 动态键 / 别名 / 常量 / 包装 / 枚举 / 清单格式问题 / 用法错误）。
+**`check-prefs-keys.py`**（python3 标准库，3.9 与 ubuntu 都能跑，约 0.1 秒）：去注释、屏蔽字符串内容后提取 `UserDefaults.standard.<方法>(… forKey: <key>)`、变量 / 属性持有 `UserDefaults.standard`（`let defaults = …`，别名按名字全工程通用，`self.defaults.set` / `x.defaults.set` 也认）后的调用、`UserDefaults(suiteName:)`（含 `.init`、`?` / `!` 解包）接收者与变量、包装函数 `saveToUserDefaults(withKey:)` / `loadFromUserDefaults(withKey:)` 的调用点、`persistentDomain(…)?["key"]` 下标；key 可以是字符串字面量、`"前缀" + 变量` / `"前缀\(变量)"`（识别成前缀）、对 `static let x = "字面量"` 常量的引用，P6 之后还有 `SettingsKey` 枚举的 `case` / `…Prefix` 常量与 `.成员` 实参。失败时列出「源码有清单无」（`NEW`，带 文件:行）、「清单有源码无」（`GONE`，带清单行号）、无法静态解析的表达式（`???`）、尚未支持的写法（`register(defaults:)`、`@AppStorage` 等，先扩展脚本再放行）。附加选项：`--list` 打印提取到的全部 key，`--dump-freeze` 打印清单解析结果，`--root` / `--freeze` 指向别的副本；回归测试 `bash scripts/test-check-prefs-keys.sh`（111 条断言，在 `/tmp` 的源码副本里新增 / 删除 / 改一个字符 / 注释与字符串里的相似文字 / 动态键 / 别名 / 接收者变体 / 兜底规则 / 常量 / 包装 / 枚举 / 清单格式问题 / 用法错误）。
 
-**`prefs-snapshot.sh`**（只在 macOS 上有意义；回归测试 `bash scripts/test-prefs-snapshot.sh`，74 条断言）：
+**兜底（fail-closed）**：源码里出现的每个 `UserDefaults` 标识符都必须落在脚本追踪得到的位置之一（`UserDefaults.standard.<方法>(`、`let x = UserDefaults.standard`、`UserDefaults(suiteName:)` 接收者 / 别名、`extension UserDefaults`）；写在形参 / 属性 / 返回值类型里（`func f(_ d: UserDefaults)`、`let defaults: UserDefaults`）、`UserDefaults.standard` 被当实参传递、`addObserver` / `removePersistentDomain` 之类一律报「无法追踪的位置」——否则那里的 `d.set(…, forKey: "新key")` 会悄悄漏过（对抗式复核时实测过 `self.defaults.set`、别处声明的别名、`?.set`、形参接收者、KVO、非 `SettingsKey` 枚举的 `.rawValue` 都曾漏过）。`key.rawValue` 只有形参 / 局部变量形式才算「转手」，`SomeEnum.x.rawValue` 要么是 `SettingsKey` 的成员、要么报错。P6 的 `SettingsStore` 注入 `defaults` 属性时，在 `scripts/check-prefs-keys.py` 的 `INJECTED_RECEIVERS` 里登记那个文件与接收者名字（评审看得到）。
+
+**`prefs-snapshot.sh`**（只在 macOS 上有意义；回归测试 `bash scripts/test-prefs-snapshot.sh`，77 条断言）：
 
 ```bash
 scripts/prefs-snapshot.sh snapshot com.natinli.PixyDbg /tmp/prefs-before.plist    # defaults export，只读该域
@@ -326,7 +331,7 @@ scripts/prefs-snapshot.sh diff before.plist after.plist --show-ignored          
 
 - **域名必须显式给**，脚本没有默认域名、绝不默认去碰 `com.natinli.Pixy`；只接受 bundle id 式的名字（`defaults` 会把路径当 plist 文件，那样能读写任意文件）；输出文件已存在时拒绝覆盖（`--force` 才覆盖）。`snapshot` 只调用一次 `defaults export`，不写任何偏好。
 - **`diff` 只比较冻结清单里的 key 与动态前缀开头的 key**（白名单），清单外的键一律不参与。这是有意的选择：同一个偏好域里还会出现不是 Pixy 写的键（设置窗口的 frame 自动保存、最近文档、`NSNavLastRootDirectory`……），它们的完整清单随系统版本变化、没法穷举（研究 U9），白名单就不需要维护忽略清单。代价是 Pixy 新增了清单外的 key 时这里看不见——那一类由 `check-prefs-keys.py` 在源码层面拦截，两道互补。
-- 比较区分类型（`repr` 级别）：Bool `true` 与整数 `1`、字符串 `"1"`、`1.0` 互不相等——这正是读取语义里要区分的；值截断显示（Data 显示字节数与 sha1 前 8 位）；二进制与 XML 两种 plist 都能读。
+- 比较区分类型（`repr` 级别；嵌套字典按键排序后再比，键顺序不同不算差异）：Bool `true` 与整数 `1`、字符串 `"1"`、`1.0` 互不相等——这正是读取语义里要区分的；值截断显示（Data 显示字节数与 sha1 前 8 位）；二进制与 XML 两种 plist 都能读。
 - 回归测试用一次性域名 `com.natinli.PixyPrefsSnapshotTest`（开始与结束都清理），并用 `defaults` 垫片断言 `snapshot` 只对该域调用了一次 `export`。
 
 **升级 / 迁移前后的核对流程**：① 改动前 `check-prefs-keys.py` 通过、三份测试通过、`snapshot` 一份「before」；② 做改动（P6 的 `SettingsStore` 迁移、给 `CustomProfile` 加字段……）；③ 同样三项再来一遍，并用**同一套操作**（打开目录、切布局、改几项设置、重启一次）生成「after」，`diff` 必须一致；有意的变化先单独批准、再同步清单与黄金样本。
