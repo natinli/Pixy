@@ -47,3 +47,11 @@ jobs:
       # 棘轮脚本自己的回归测试：在临时副本里制造违规，断言每一种都会失败；只依赖 bash + python3。
       - name: Test the ratchet script
         run: bash scripts/test-ratchet.sh
+
+      # 偏好 key 冻结：源码里用到的每个 UserDefaults key（含 videoPosition_ / CustomStyle_v2_ 这类动态前缀）都必须与
+      # docs/dev/settings-keys.txt 一一对应——key 是外部契约，改名会让老用户的设置丢失。只依赖 python3。
+      - name: Check preference keys (frozen list)
+        run: python3 scripts/check-prefs-keys.py
+
+      - name: Test the preference-keys check
+        run: bash scripts/test-check-prefs-keys.sh

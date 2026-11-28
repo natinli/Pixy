@@ -1,0 +1,90 @@
+# Pixy 偏好（UserDefaults）key 冻结清单 —— V9「偏好零差异」的基准。
+#
+# 偏好 key 是外部契约：用户机器上的偏好域里已经存着它们，改名等于让老用户的设置丢失；scripts/bench/run.sh
+# 也直接读写 lastFolder / hasNormalExit。本清单冻结了 HEAD 源码里用到的全部偏好 key；P6 引入 SettingsStore 之后，
+# SettingsKey 枚举的 rawValue 必须逐字等于这里的固定 key。
+#
+# 谁在用它：
+#   * scripts/check-prefs-keys.py   从源码提取全部 key，与本清单逐项比较（CI 的 ubuntu 任务里跑）；
+#   * scripts/prefs-snapshot.sh     升级 / 重构前后对比 defaults export，只比较本清单里的 key 与动态前缀。
+#
+# 格式：每行一个 key，后面可跟 `# 类型；默认值；备注`（注释只给人看，脚本不解析）。固定 key 按字节序排序、不许重复；
+# 动态键族放在文件末尾的「dynamic prefixes」段（前缀匹配，key = 前缀 + 运行时的值）。
+# 新增 / 改名 / 删除 key 是用户可见的外部契约变更，需要评审，并在同一提交里更新本文件。
+#
+# 数量说明：固定 key 67 个 = 源码里以字面量 / 常量出现的全部 key（含系统键 AppleLanguages，以及整块 JSON 的 CustomStyle_v2_current）。
+# 研究（state-and-settings.md §3.2）数的是 76 个，多出的 9 个是 CustomStyle_v2_1 … CustomStyle_v2_9 九个「配置样式」槽位——
+# 源码里它们不是字面量，而是 "CustomStyle_v2_" + 按键 1…9 拼出来的，所以归在动态前缀 CustomStyle_v2_ 名下。
+#
+# 默认值是「缺失时的有效值」（读取形式是 value(forKey:) as? T，缺失或类型不符就保持属性初始值，见 UserDefaultsSemanticsTests）。
+AppleLanguages                   # [String]（系统键）；系统决定；语言选择器写入，选「自动」时 removeObject
+CustomStyle_v2_current           # Data（JSON 编码的 CustomProfile，字段名即存储格式）；缺失或解码失败 → CustomProfile() 全默认值
+appearance                       # String（"" / aqua / darkAqua）；缺失 = 跟随系统
+autoHideCursorWhenFullscreen     # Bool；false
+autoHideToolbar                  # Bool；false；设置面板只写 key、不改内存值，重启后才生效
+autoPlaySelectedVideo            # Bool；true
+autoPlayVisibleVideo             # Bool；false；只读（写入已被注释，旧版本可能留有值）
+blackBgAlways                    # Bool；false
+blackBgAlwaysForVideo            # Bool；true
+blackBgInFullScreen              # Bool；false
+blackBgInFullScreenForVideo      # Bool；false
+clickEdgeToSwitchImage           # Bool；false
+collectionViewItemShowTooltip    # Bool；true
+currentTag                       # String；nil；只读，全工程无人写（属性是死的）
+customLabels                     # [[String: Any]]（每项 {name, colorIndex?}）；缺失 → 系统颜色标签；常量 CustomTagView.userDefaultsKey
+deleteWithoutConfirm             # Bool；false
+dirTreeAutoExpand                # Bool；false
+doNotUseFFmpeg                   # Bool；false
+doubleClickOpenWithDefaultApp    # Bool；false
+enhancedIndexEnabled             # Bool；true
+folderSearchDepth                # Int；4
+folderSearchDepth_External       # Int；0
+globalVar.myFavoritesArray       # [String]；有效默认 []（声明默认 ["/"] 被启动时的 ?? [] 覆盖）；含哨兵 __SEPARATOR__；key 里带着旧属性路径
+hasNormalExit                    # Bool；缺失 = 不触发崩溃恢复；启动置 false、正常退出置 true，上次未正常退出会把 lastFolder 改写成 file:///（scripts/bench/run.sh 依赖）
+homeFolder                       # String；file:///
+isEnableHDR                      # Bool；true；macOS < 14 加载后强制 false
+isEnterKeyToOpen                 # Bool；false
+isEscKeyToGoBack                 # Bool；true
+isFirstTimeUse                   # Bool；true
+isGenHdThumb                     # Bool；false
+isLargeImageFitWindow            # Bool；true
+isMirrorLocked                   # Bool；false
+isPanWhenZoomed                  # Bool；false
+isPreferInternalThumb            # Bool；false
+isRawUseEmbeddedThumb            # Bool；false
+isRecursiveContainFolder         # Bool；false
+isRotationLocked                 # Bool；false
+isShowAllTypeFile                # Bool；false
+isShowHiddenFile                 # Bool；false；新窗口 viewDidLoad 与创建窗口时各读一次
+isShowImageFile                  # Bool；true
+isShowRawFile                    # Bool；true
+isShowVideoFile                  # Bool；true
+isZoomLocked                     # Bool；false
+keepFilterStateWhenSwitchFolder  # Bool；false
+largeImageViewShowTagsAndRating  # Bool；true
+lastFolder                       # String（file:// URL）；缺失 → file:///；每次切换目录都写（scripts/bench/run.sh 依赖）
+loopBrowsing                     # Bool；false
+memUseLimit                      # Int（MB）；4000
+openLastFolder                   # Bool；true
+portableMode                     # Bool；false；读后丢弃（功能被禁用），写入后永远读不回
+randomFolderThumb                # Bool；false
+scrollMouseWheelToZoom           # Bool；false
+scrollSensitivity                # Double；5.0
+terminateAfterLastWindowClosed   # Bool；true
+thumbThreadNum                   # Int；8
+thumbThreadNum_External          # Int；1
+thumbnailExcludeList             # [String]；[]
+thumbnailOfFolderUseStacking     # Bool；true
+useInternalPlayer                # Bool；true
+usePinyinInitialSearch           # Bool；false
+usePinyinSearch                  # Bool；false
+videoPlayRememberPosition        # Bool；false
+videoPlaySequentialPlay          # Bool；false
+videoPlaybackRate                # Float；1.0；读取用 as? Float
+videoVolume                      # Float；1.0；读取用 as? Float
+videoVolumeBeforeMute            # Float；缺失得 0、再按 > 0 ? 值 : 1.0（float(forKey:)）
+windowFrame                      # String（NSStringFromRect）；缺失 → 不恢复窗口 frame
+
+# dynamic prefixes
+CustomStyle_v2_                  # Data（同 CustomStyle_v2_current）；槽位 1…9 = 键盘 ⌘⌥1…9 保存、⌥1…9 读取的「配置样式」；缺失 → CustomProfile()
+videoPosition_                   # Double（秒）；key = 前缀 + 视频 URL 的 absoluteString；仅 videoPlayRememberPosition 开启时写；每个看过的视频一个 key，永不清理
