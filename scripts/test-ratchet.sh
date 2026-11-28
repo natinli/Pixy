@@ -798,7 +798,346 @@ run update --allow-moves
 assert_rc "没有基线时 update --allow-moves 要求先生成基线" 2
 
 # ==========================================================================================================
-echo "== 6. 真实仓库没被改动 =="
+echo "== 6. 基线守卫：check-baseline（当前基线相对 REF 的基线不许变差）=="
+
+# 改基线文件的小工具（模拟「手改」）：sub <行前缀> <旧> <新> / add <整行> / drop <行前缀> / droplast <行前缀>
+cat > "$TMP/bledit.py" <<'PYBL'
+import sys
+p, mode = sys.argv[1], sys.argv[2]
+lines = open(p, encoding="utf-8").read().split("\n")
+trail = lines[-1] == ""
+if trail:
+    lines.pop()
+if mode == "sub":
+    prefix, old, new = sys.argv[3:6]
+    hits = [i for i, l in enumerate(lines) if l.startswith(prefix)]
+    assert len(hits) == 1, (prefix, hits)
+    assert old in lines[hits[0]], (lines[hits[0]], old)
+    lines[hits[0]] = lines[hits[0]].replace(old, new, 1)
+elif mode == "add":
+    lines.append(sys.argv[3])
+elif mode == "drop":
+    lines = [l for l in lines if not l.startswith(sys.argv[3])]
+elif mode == "droplast":
+    hits = [i for i, l in enumerate(lines) if l.startswith(sys.argv[3])]
+    del lines[hits[-1]]
+else:
+    raise SystemExit("bad mode " + mode)
+open(p, "w", encoding="utf-8").write("\n".join(lines) + ("\n" if trail else ""))
+PYBL
+bl() { "$PY" "$TMP/bledit.py" "$W/$BASELINE_REL" "$@" || { echo "bledit 失败：$*" >&2; exit 1; }; }
+
+del_todo() {   # del_todo <副本内路径>：删掉第一行 TODO 注释（合法的改善：todo 少一个）
+    "$PY" - "$W/$1" <<'PYT'
+import re, sys
+p = sys.argv[1]
+lines = open(p, encoding="utf-8").read().split("\n")
+i = next(n for n, l in enumerate(lines) if re.match(r"^\s*//.*\bTODO\b", l))
+del lines[i]
+open(p, "w", encoding="utf-8").write("\n".join(lines))
+PYT
+}
+del_blank_in_fn() {   # del_blank_in_fn <副本内路径> <函数名> <个数>：删函数体里 N 个空行（两侧都不是注释，不会改变任何计数）
+    "$PY" - "$W" "$1" "$2" "$3" <<'PYB'
+import os, sys
+w, rel, name, n = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
+sys.path.insert(0, os.path.join(w, "scripts"))
+import ratchet
+p = os.path.join(w, rel)
+text = open(p, encoding="utf-8").read()
+code, _ = ratchet.strip_swift(text)
+_, s, e = [f for f in ratchet.find_functions(code) if f[0] == name][0]
+lines = text.split("\n")
+cand = [i for i in range(s, e - 1) if lines[i].strip() == "" and not lines[i - 1].strip().startswith("//") and not lines[i + 1].strip().startswith("//")]
+assert len(cand) >= n, len(cand)
+for i in sorted(cand[:n], reverse=True):
+    del lines[i]
+open(p, "w", encoding="utf-8").write("\n".join(lines))
+PYB
+}
+add_globalvar() {   # add_globalvar <个数>：在小文件末尾追加 N 处 globalVar 引用
+    local i=0
+    while [ "$i" -lt "$1" ]; do append_line "$SMALL" 'let _ = globalVar'; i=$((i + 1)); done
+}
+
+new_case g_clean
+run check-baseline --base HEAD
+assert_rc "基线没动：check-baseline 通过" 0
+assert_out "  报通过" "baseline guard OK"
+run check-baseline --help
+assert_rc "check-baseline --help" 0
+assert_out "  有 --fail-on-new-waiver" "--fail-on-new-waiver"
+run --help
+assert_out "--help 写明基线守卫" "基线守卫（check-baseline）"
+assert_out "--help 写明改善必须锁定的范围" "改善必须锁定（check --strict-improve）"
+run check-baseline
+assert_rc "没给 --base" 2
+
+# ---- 手改基线放松数字：check 放行，check-baseline 抓住 ----------------------------------------------------
+new_case g_attack_counter   # 代码里多了 3 处 globalVar，再把基线改成「刚好够」——和 update --force 去掉 waiver 的结果一样
+add_globalvar 3
+run update --force --reason tmp
+assert_rc "（准备）update --force 写入变差" 0
+bl drop "waiver${TAB}"
+run check --strict-improve
+assert_rc "把基线改松 + 去掉 waiver：check --strict-improve 照样通过（这就是缺口）" 0
+run check-baseline --base HEAD
+assert_rc "  check-baseline 抓住" 1
+assert_out "  点名指标与 REF 值 -> 当前值" "globalVar: REF 456 -> 当前 459（+3）"
+assert_out "  点名基线里变大的文件行" "+3  ${SMALL}  (0 -> 3)"
+assert_out "  提示不要手改基线" "不要手改"
+assert_out "  收尾报失败" "baseline guard FAILED"
+
+new_case g_hand_fn   # 把一个 ≥100 行函数的行数上限手改大
+bl sub "fn${TAB}FlowVision/Sources/ViewController.swift::startBackgroundTaskThread${TAB}" "${TAB}677${TAB}" "${TAB}900${TAB}"
+run check
+assert_rc "手改 fn 行（677 -> 900）：普通 check 放行" 0
+run check --strict-improve
+assert_rc "  --strict-improve 把「基线比实测高」当作未锁定的改善而失败" 1
+run check-baseline --base HEAD
+assert_rc "  check-baseline 抓住" 1
+assert_out "  点名 fn_cap_lines" "fn_cap_lines: REF"
+assert_out "  增量 223" "（+223）"
+assert_out "  点名函数" "startBackgroundTaskThread"
+
+new_case g_hand_lines   # 把一个中等大小文件的行数上限手改大
+bl sub "file${TAB}FlowVision/Sources/AppDelegate.swift${TAB}" "lines=1308" "lines=1500"
+run check
+assert_rc "手改 file 行（1308 -> 1500）：普通 check 放行" 0
+run check-baseline --base HEAD
+assert_rc "  check-baseline 抓住（两边都有的文件超过 500 行的部分之和变大；max_file_lines / files_ge_* 都看不出来）" 1
+assert_out "  点名 lines_over_free" "lines_over_free（两边都有的文件超过 500 行的部分之和）: REF"
+assert_out "  增量 192" "（+192）"
+assert_out "  点名文件" "FlowVision/Sources/AppDelegate.swift"
+assert_no_out "  这一处没有动最大文件" "max_file_lines: REF"
+
+new_case g_hand_max   # 把最大文件的行数手改大
+bl sub "file${TAB}FlowVision/Sources/Views/LargeImageView.swift${TAB}" "lines=2948" "lines=3500"
+run check-baseline --base HEAD
+assert_rc "手改最大文件的行数（2948 -> 3500）" 1
+assert_out "  点名 max_file_lines" "max_file_lines: REF 2948 -> 当前 3500"
+
+new_case g_hand_newrow   # 往基线里手加一个超过新文件上限的文件行（绕开「新文件 ≤500 行」的严格阈值）
+bl add "file${TAB}FlowVision/Sources/Common/BigNew.swift${TAB}lines=1300${TAB}fn_max=0"
+run check-baseline --base HEAD
+assert_rc "基线里多了一个 1300 行的新文件行" 1
+assert_out "  点名新文件行与上限" "1300 行 > 新文件上限 1200"
+
+new_case g_hand_dead   # 往基线里手加一条死符号候选
+bl add "dead${TAB}func${TAB}ratchetPhantomSymbol"
+run check-baseline --base HEAD
+assert_rc "基线里多了一条 dead 行" 1
+assert_out "  点名死符号" "func ratchetPhantomSymbol"
+
+new_case g_hand_edge   # 往基线里手加一个层间依赖三元组（check / --strict-improve 都看不出来）
+bl add "edge${TAB}Common${TAB}AppRoot${TAB}RatchetPhantomType"
+run check --strict-improve
+assert_rc "基线里多了一条 edge 行：check --strict-improve 看不出来" 0
+run check-baseline --base HEAD
+assert_rc "  check-baseline 抓住" 1
+assert_out "  点名三元组" "Common -> AppRoot  引用了 RatchetPhantomType"
+
+new_case g_hand_phantom   # 往基线里手加一个不存在的文件行，让全局合计虚高
+bl add "file${TAB}FlowVision/Sources/Common/Phantom.swift${TAB}lines=100${TAB}fn_max=0${TAB}globalVar=5"
+run check
+assert_rc "基线里多了一个不存在的文件行（globalVar=5）：普通 check 放行" 0
+run check --strict-improve
+assert_rc "  --strict-improve 抓住（基线合计高于实测）" 1
+run check-baseline --base HEAD
+assert_rc "  check-baseline 也抓住" 1
+assert_out "  点名文件行" "FlowVision/Sources/Common/Phantom.swift"
+assert_out "  标出 REF 里没有这一行" "REF 里没有这个文件行"
+
+new_case g_deleted   # 基线文件被删
+rm -f "${W:?}/${BASELINE_REL:?}"
+run check-baseline --base HEAD
+assert_rc "当前工作树里基线文件被删" 1
+assert_out "  说明基线不能被删除" "基线不能被删除"
+
+new_case g_zero   # 绝对规则：当前代码里禁用 import 必须为 0（不看基线）
+mkdir -p "$W/Packages/PixyCore/Sources/PixyCore"
+printf 'import AppKit\nimport Foundation\npublic func ratchetGuardProbe() -> Int { 1 }\npublic let ratchetGuardUse = ratchetGuardProbe()\n' > "$W/Packages/PixyCore/Sources/PixyCore/G.swift"
+run check-baseline --base HEAD
+assert_rc "PixyCore 里 import AppKit：check-baseline 同样失败" 1
+assert_out "  FAIL 禁用 import" "FAIL    forbidden_imports"
+
+# ---- 合法的改动不误伤 ------------------------------------------------------------------------------------
+new_case g_improve   # 删一行 TODO 并 update 收紧基线
+del_todo FlowVision/Sources/ViewController.swift
+run update
+assert_rc "（准备）update 收紧基线" 0
+run check-baseline --base HEAD
+assert_rc "update 收紧基线：check-baseline 通过" 0
+assert_out "  列出改善" "todo: REF 14 -> 当前 13"
+run check --strict-improve
+assert_rc "  update 之后 check --strict-improve 通过" 0
+
+new_case g_move_pure   # 纯搬迁经 update --allow-moves 更新基线：逐文件行有增减，全局合计不变
+mv_func "$IMG" createCompositeImage "$COMPOSITE"
+run update --allow-moves
+assert_rc "（准备）update --allow-moves" 0
+run check-baseline --base HEAD
+assert_rc "纯搬迁（新文件行 + 旧文件行变短）：check-baseline 通过" 0
+assert_out "  报通过" "baseline guard OK"
+if grep -q "^file${TAB}FlowVision/Sources/Common/ImageComposite.swift${TAB}" "$W/$BASELINE_REL"; then ok "  基线里确实多了新文件行"; else bad "  基线里没有新文件行"; fi
+
+new_case g_move_layer   # 方法搬进 VCExt 的新 extension 文件：按文件计的 layer_violations +1，三元组集合不变
+mv_func FlowVision/Sources/ViewController.swift startBackgroundTaskThread FlowVision/Sources/ViewControllerExtension/Background.swift --wrap "extension ViewController"
+run update --allow-moves --allow '^extension ViewController \{$' --allow '^\}$'
+assert_rc "（准备）update --allow-moves" 0
+if grep -q "^file${TAB}FlowVision/Sources/ViewControllerExtension/Background.swift${TAB}.*layer_violations=1" "$W/$BASELINE_REL"; then ok "  新文件行带着 layer_violations=1（全局按文件计的数字确实变多了）"; else bad "  新文件行没有 layer_violations"; fi
+run check-baseline --base HEAD
+assert_rc "搬进 VCExt 的新文件：check-baseline 通过" 0
+
+new_case g_move_method   # 677 行的函数搬进根级新文件（≥100 行函数按限定名认领）
+mv_func FlowVision/Sources/ViewController.swift startBackgroundTaskThread FlowVision/Sources/ViewController+Background.swift --wrap "extension ViewController"
+run update --allow-moves --allow '^extension ViewController \{$' --allow '^\}$'
+assert_rc "（准备）update --allow-moves" 0
+run check-baseline --base HEAD
+assert_rc "方法搬进新 extension 文件：check-baseline 通过" 0
+
+# ---- waiver ---------------------------------------------------------------------------------------------
+new_case g_waiver_add   # 正规的放松：update --force --reason，留 waiver
+append_line "$SMALL" 'let _ = globalVar'
+run update --force --reason "测试：确需新增一处引用"
+assert_rc "（准备）update --force --reason" 0
+run check-baseline --base HEAD
+assert_rc "新增 waiver：默认通过" 0
+assert_out "  变差的指标标成已豁免" "WAIVED  globalVar"
+assert_out "  醒目点名新增的 waiver" "WAIVER  新增了 1 条豁免"
+assert_out "  点名指标" "指标 globalVar"
+assert_out "  点名理由" "理由：测试：确需新增一处引用"
+run check-baseline --base HEAD --fail-on-new-waiver
+assert_rc "  --fail-on-new-waiver：失败" 1
+assert_out "  说明原因" "--fail-on-new-waiver"
+GH=$(cd "$W" && GITHUB_ACTIONS=true "$PY" scripts/ratchet.py check-baseline --base HEAD 2>&1)
+case "$GH" in *"::warning title="*"理由：测试：确需新增一处引用"*) ok "  在 GitHub Actions 里输出 ::warning:: 注释" ;; *) bad "  没有输出 ::warning::" ;; esac
+
+new_case g_waiver_amount   # waiver 只豁免它写明的数值：之后手改基线再放松更多，不在豁免范围内
+append_line "$SMALL" 'let _ = globalVar'
+run update --force --reason "第一次"
+add_globalvar 5
+run update --force --reason "第二次"
+bl droplast "waiver${TAB}"
+run check-baseline --base HEAD
+assert_rc "只留下第一条 waiver（写明 457），基线实际是 462" 1
+assert_out "  点名超出豁免的指标" "globalVar: REF 456 -> 当前 462（+6）"
+assert_out "  新增的 waiver 仍被点名" "WAIVER  新增了 1 条豁免"
+
+base_lines() {   # base_lines <路径>：基线里某个文件行的 lines=
+    sed -n "s|^file${TAB}${1}${TAB}lines=\([0-9]*\).*|\1|p" "$W/$BASELINE_REL"
+}
+new_case g_waiver_file   # 大文件被 update --force 允许变长：waiver 只豁免写明的行数
+append_line "$BIG" '// 一行说明文字'
+run update --force --reason "测试：大文件加一行说明"
+assert_rc "（准备）update --force" 0
+run check-baseline --base HEAD
+assert_rc "已有大文件变长且有 file: waiver：通过" 0
+assert_out "  标成已豁免" "WAIVED  lines_over_free"
+N0=$(base_lines "$BIG")
+bl sub "file${TAB}${BIG}${TAB}" "lines=${N0}" "lines=$((N0 + 50))"
+run check-baseline --base HEAD
+assert_rc "  再把这个文件行的行数手改大 50（超出 waiver 写明的行数）" 1
+assert_out "  点名文件与手改后的行数" "${BIG}  ("
+assert_out "  新行数" "-> $((N0 + 50)) 行)"
+
+new_case g_waiver_del   # 删除 waiver 行是改善
+append_line "$SMALL" 'let _ = globalVar'
+run update --force --reason "测试：先放松"
+(cd "$W" && git add -A && git commit -q -m forced)
+bl drop "waiver${TAB}"
+run check-baseline --base HEAD
+assert_rc "只删除 waiver 行（数字不变）" 0
+assert_out "  记为改善" "删除了 1 条豁免"
+
+# ---- 比较基准取不到 --------------------------------------------------------------------------------------
+new_case g_ref_missing
+run check-baseline --base no-such-ref-xyz
+assert_rc "REF 在仓库里不存在：视为通过并说明" 0
+assert_out "  说明跳过" "SKIPPED"
+assert_out "  说明原因" "不存在"
+run check-baseline --base 0000000000000000000000000000000000000000
+assert_rc "REF 是全 0 的 SHA（首次推送）" 0
+assert_out "  说明是首次推送" "分支的第一次推送"
+
+new_case g_ref_nobase   # REF 那个提交里还没有基线文件
+(cd "$W" && git rm -q "$BASELINE_REL" && git commit -q -m nobaseline && git checkout -q HEAD~1 -- "$BASELINE_REL")
+run check-baseline --base HEAD
+assert_rc "REF 里还没有基线文件（第一个带棘轮的提交）：通过并说明" 0
+assert_out "  说明跳过" "还没有"
+
+new_case g_ref_shallow   # 浅克隆里取不到 REF
+(cd "$W" && git commit -q --allow-empty -m c2 && git commit -q --allow-empty -m c3)
+if git clone -q --depth 1 "file://$W" "$TMP/shallow" >/dev/null 2>&1; then
+    OUT=$(cd "$TMP/shallow" && "$PY" scripts/ratchet.py check-baseline --base HEAD~1 2>&1); RC=$?
+    assert_rc "浅克隆里取不到 REF（HEAD~1）：无法判定" 2
+    assert_out "  说明是浅克隆" "浅克隆"
+    assert_out "  告诉 CI 里怎么取" "fetch-depth: 0"
+    OUT=$(cd "$TMP/shallow" && "$PY" scripts/ratchet.py check-baseline --base HEAD 2>&1); RC=$?
+    assert_rc "  浅克隆里取得到的 REF（HEAD）正常比较" 0
+else
+    bad "无法创建浅克隆（git clone --depth 1 file://）"
+fi
+
+new_case g_ref_nogit
+rm -rf "${W:?}/.git"
+run check-baseline --base HEAD
+assert_rc "没有 git 仓库：无法判定" 2
+assert_out "  说明需要 git" "需要 git 仓库"
+
+# ==========================================================================================================
+echo "== 7. 严格改善（check --strict-improve）的范围与并行车道 =="
+
+new_case s_wiggle   # 函数里删 3 个空行：文件 / 函数缩短不到 20 行，不强制 update
+del_blank_in_fn FlowVision/Sources/ViewController.swift startBackgroundTaskThread 3
+run check --strict-improve
+assert_rc "删 3 个空行（文件 / 函数各缩短 3 行）：--strict-improve 不强制" 0
+assert_out "  仍然报告改善" "变短了"
+assert_out "  说明不强制的范围" "不强制"
+assert_no_out "  不报 FAILED" "FAILED"
+
+new_case s_shrink   # 删 25 个空行：达到 20 行，必须锁定
+del_blank_in_fn FlowVision/Sources/ViewController.swift startBackgroundTaskThread 25
+run check
+assert_rc "删 25 个空行：普通 check 通过" 0
+run check --strict-improve
+assert_rc "  --strict-improve 要求锁定（缩短 ≥20 行）" 1
+assert_out "  说明要锁定" "还没有锁进基线"
+run update
+assert_rc "  update 锁定" 0
+run check --strict-improve
+assert_rc "  锁定之后通过" 0
+assert_out "  没有待锁定的改善" "ratchet OK（0 处改善待锁定）"
+
+new_case s_counter   # 计数类改善：少一行 TODO 就要锁定（不管多小）
+del_todo FlowVision/Sources/ViewController.swift
+run check --strict-improve
+assert_rc "删一行 TODO：--strict-improve 失败" 1
+assert_out "  说明要锁定" "还没有锁进基线"
+
+new_case p_lanes   # 两个互不重叠的车道各改各的文件、各自 update，合并时基线文件无冲突
+BR=$(cd "$W" && git rev-parse --abbrev-ref HEAD)
+BASEC=$(cd "$W" && git rev-parse HEAD)
+(cd "$W" && git checkout -q -b laneA)
+del_todo FlowVision/Sources/ViewController.swift
+run update
+assert_rc "车道 A：删 ViewController.swift 的一行 TODO 并 update" 0
+(cd "$W" && git commit -q -am laneA && git checkout -q "$BR" && git checkout -q -b laneB)
+del_todo FlowVision/Sources/Common/ImageProcess.swift
+run update
+assert_rc "车道 B：删 ImageProcess.swift 的一行 TODO 并 update" 0
+(cd "$W" && git commit -q -am laneB && git checkout -q "$BR")
+MERGE_OUT=$(cd "$W" && git merge -q laneA 2>&1 && git merge -q laneB -m merged 2>&1); MERGE_RC=$?
+if [ "$MERGE_RC" -eq 0 ]; then ok "两个车道的基线改动合并无冲突"; else bad "合并有冲突：${MERGE_OUT}"; fi
+if grep -q '^<<<<<<<' "$W/$BASELINE_REL"; then bad "  基线里有冲突标记"; else ok "  基线里没有冲突标记"; fi
+run check --strict-improve
+assert_rc "  合并后 check --strict-improve 通过（基线合计 = 实测）" 0
+run check-baseline --base "$BASEC"
+assert_rc "  合并后 check-baseline（相对分叉点）通过" 0
+assert_out "  两处改善都在" "todo: REF 14 -> 当前 12"
+
+# ==========================================================================================================
+echo "== 8. 真实仓库没被改动 =="
 FP_AFTER=$(fingerprint)
 if [ "$FP_BEFORE" = "$FP_AFTER" ]; then ok "真实仓库的 git status、基线、脚本、文档在测试前后一致"; else bad "真实仓库被改动了"; fi
 

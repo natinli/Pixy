@@ -9,13 +9,42 @@
 
 子命令
   check   重新度量并与基线比较（CI 用）。变差退出 1；变好只提示去 update；没有基线退出 2。
-          --strict-improve   有未锁定的改善也失败（想防止改善悄悄丢失时用）
+          --strict-improve   改善必须锁定（CI 用）：见下「改善必须锁定」
   update  把基线重写为当前值，只允许基线变好：有任何变差（含新文件超过严格阈值）就拒绝并列出原因。
           --force --reason 原因   变差也写入，并在基线里追加 waiver 行留痕（绝对规则不可豁免）
           --allow-moves [--allow REGEX ...]   搬迁许可：见下「搬迁许可」
+  check-baseline --base REF   基线守卫（CI 用）：当前基线文件相对 REF 时刻的基线文件不许变差，见下「基线守卫」
+          --fail-on-new-waiver   新增 waiver 行也失败（默认只醒目警告，留给人工评审）
   docs    检查 docs/dev/modules.md 与 architecture.md 里的「（N 行）」「（N 文件）」「共 N 个 Swift 文件」
           与实际是否一致（有偏差退出 1；--warn-only 只打印）
   report  只打印当前各指标、最大文件 / 函数、层间引用、死符号候选，不判定
+
+基线守卫（check-baseline）
+  check 拿「同一个提交里的」基线来比，所以手改 scripts/ratchet-baseline.txt 的数字就能让 check 通过。
+  check-baseline 补上这个缺口：比较「REF 时刻的基线」与「当前工作树的基线」，当前基线相对 REF 不许变差。
+  判定用全局合计（把逐文件行求和），不看逐文件行——搬迁 / 拆分提交会让逐文件行合法地增减、新增文件行：
+    * 每个计数类指标、files_ge_*、fn_ge_*、fn_lines_ge_100、fn_cap_lines（基线里 ≥100 行函数的行数上限之和）、
+      max_file_lines、fn_max_lines 的合计 / 最大值不许变大；
+    * 两边都有的文件：超过 500 行的部分之和（lines_over_free）不许变大（手改 file 行的行数上限只有它看得见）；
+      新文件行不许超过搬迁许可的新文件上限 1200 行；
+    * 死符号、层间依赖三元组不许出现 REF 里没有的新成员；layer_violations / layer_violating_files 只比
+      两边都有的文件（新文件天然带着层间引用，由三元组把关）；
+    * 当前代码里的绝对规则（禁用 import、杂散文件、重名文件、未被度量的 .swift）必须为 0；
+    * 新增的 waiver 行点名打印（日期 / 指标 / 增量 / 理由）：默认不失败，但会醒目警告，留给人工评审；
+      它所对应的指标变差视为已豁免（豁免只覆盖它写明的数值）；--fail-on-new-waiver 则失败；删除 waiver 行是改善。
+  REF 取不到：全 0 的 SHA（首次推送）、仓库里不存在的 REF、REF 里还没有基线文件都视为通过并说明；
+  浅克隆里取不到则报错退出 2，并说明 CI 里怎么取（actions/checkout 的 fetch-depth: 0）。退出码 0 通过 / 1 变差 / 2 无法判定。
+  本地预检：python3 scripts/ratchet.py check-baseline --base origin/main。不要手改基线文件：改善用 update，
+  确需变差用 update --force --reason（留 waiver）。
+
+改善必须锁定（check --strict-improve）
+  默认的 check 对「改善」只提示去 update，没锁进基线的改善之后会被新增的同类债务「花掉」。--strict-improve 把下面这些
+  改善没写进基线也当失败：各计数类指标（globalVar / publicVar / 服务定位器 / 手动加锁 / UserDefaults / 注释掉的代码 / TODO /
+  层间违规……）、≥50 / 100 / 200 行函数的个数、≥1000 / 2000 行的文件个数、有层间违规的文件数、死符号、
+  不再是 ≥100 行的函数、以及缩短 ≥ LOCK_SLACK_LINES（20）行的文件 / 函数。
+  不强制：随正常编辑上下波动的长度类指标——文件 / 函数缩短不到 20 行、max_file_lines、fn_max_lines、fn_lines_ge_100、
+  fn_cap_lines；强制了会让每次小改动都要 update。代价是每个文件 / 函数最多藏着不到 20 行的未锁定改善。
+  强制之后，计数类指标的基线合计必然等于实测值（基线里多出来的虚高行会被当成「未锁定的改善」而失败）。
 
 搬迁许可（check / update 都可加 --allow-moves）
   拆巨型文件、把代码搬进包的提交会被「新文件严格阈值」和「函数按 文件::函数名 记基线」判成变差。
@@ -145,12 +174,19 @@ COUNTERS = (
 FILE_FIELDS = ("lines", "fn_max", "fn_ge_50", "fn_ge_100", "fn_ge_200", "fn_lines_ge_100") + COUNTERS
 ALWAYS_WRITTEN = ("lines", "fn_max")   # 其余字段为 0 时不写进基线
 
+# check --strict-improve：这些指标的改善没写进基线就失败；其余长度类指标随正常编辑上下波动，不强制（见模块说明）。
+LOCKED_METRICS = frozenset(COUNTERS + ("fn_ge_50", "fn_ge_100", "fn_ge_200", "files_ge_1000", "files_ge_2000",
+                                       "layer_violating_files"))
+LOCK_SLACK_LINES = 20   # 文件 / 函数缩短不到这么多行不强制锁定；达到了就必须 update
+
 # 指标全表：(键, 判定方式)。'down' 棘轮；'zero' 必须为 0；'info' 仅显示
+# fn_cap_lines 是为基线守卫补的派生指标：逐函数行数上限只存在于基线的 fn 行里，手改它不会改变任何计数，
+# 只有这个合计能看见（规则允许的任何改动——包括搬迁——都不会让它变大）。
 METRICS = (
     ("files", "info"), ("lines_total", "info"), ("functions", "info"),
     ("max_file_lines", "down"), ("files_ge_1000", "down"), ("files_ge_2000", "down"),
     ("fn_ge_50", "down"), ("fn_ge_100", "down"), ("fn_ge_200", "down"), ("fn_max_lines", "down"),
-    ("fn_lines_ge_100", "down"),
+    ("fn_lines_ge_100", "down"), ("fn_cap_lines", "down"),
     ("globalVar", "down"), ("publicVar", "down"), ("service_locator", "down"),
     ("fileDB_lock_unlock", "down"), ("fileDB_db", "down"), ("lock_unlock", "down"),
     ("NSLock", "down"), ("DispatchSemaphore", "down"), ("NSCondition", "down"), ("Thread_init", "down"),
@@ -176,6 +212,8 @@ HINTS = {
     "unmeasured": "这些 .swift 不在 FlowVision/Sources、Packages/*/Sources、PixyTests、Packages/*/Tests 里，棘轮完全不度量它们（代码放在那里能躲过全部指标）：搬进上述目录；确属新的源码根就改 scripts/ratchet.py 顶部的 PROD_RE / TEST_RE 并同步 docs/dev/build.md。",
     "move": "搬迁许可只给纯搬迁：已有文件不许变长 / 指标不许变差，新文件 ≤1200 行，≥100 行的函数要有同名（含所属类型）的来源，不许产生新的层间依赖。夹带改动请拆成两个提交（先搬后改，改的那个按普通规则检查）。",
     "force": "确属必要时：python3 scripts/ratchet.py update --force --reason '原因'（会在基线里留下 waiver 记录，评审时看得到）。",
+    "tamper": "基线文件相对 REF 变差了：基线只能由 `ratchet.py update` 写（改善时跑 update；确属必要用 update --force --reason，留 waiver）。不要手改 scripts/ratchet-baseline.txt 的数字去让 check 通过；改代码，让数字回到 REF 的水平。",
+    "ref": "比较基准 REF 取不到（浅克隆）：CI 里 actions/checkout 要写 fetch-depth: 0；本地用 `git fetch --unshallow`（或 `git fetch --deepen=50`），或者换一个取得到的 --base。",
 }
 
 
@@ -642,8 +680,9 @@ def measure(root):
     return snap
 
 
-def aggregate(recs, dead_count=0):
-    """逐文件记录 -> 全工程指标（measure 的结果和基线文件共用这一个函数，口径必然一致）。"""
+def aggregate(recs, dead_count=0, fns=None):
+    """逐文件记录 -> 全工程指标（measure 的结果和基线文件共用这一个函数，口径必然一致）。
+    fns：{「路径::函数名」: 行数}（≥100 行的函数），用来算 fn_cap_lines。"""
     g = {}
     lines = [r.get("lines", 0) for r in recs.values()]
     g["files"] = len(recs)
@@ -654,13 +693,14 @@ def aggregate(recs, dead_count=0):
     for k in ("fn_ge_50", "fn_ge_100", "fn_ge_200", "fn_lines_ge_100") + COUNTERS:
         g[k] = sum(r.get(k, 0) for r in recs.values())
     g["fn_max_lines"] = max([r.get("fn_max", 0) for r in recs.values()] or [0])
+    g["fn_cap_lines"] = sum((fns or {}).values())
     g["layer_violating_files"] = sum(1 for r in recs.values() if r.get("layer_violations", 0) > 0)
     g["dead_toplevel_symbols"] = dead_count
     return g
 
 
 def current_metrics(snap):
-    g = aggregate(snap.recs, len(snap.dead))
+    g = aggregate(snap.recs, len(snap.dead), snap.fns)
     g["functions"] = snap.functions
     g["forbidden_imports"] = len(snap.forbidden)
     g["stray_files_in_sync_roots"] = len(snap.stray)
@@ -711,9 +751,14 @@ def baseline_lines(snap, waivers):
 
 
 def parse_baseline(path):
-    base = Baseline()
     with open(path, encoding="utf-8") as fh:
-        raw = fh.read().split("\n")
+        return parse_baseline_text(fh.read(), path)
+
+
+def parse_baseline_text(text, path):
+    """解析基线文本；path 只用于报错信息（文件路径，或「提交:路径」）。"""
+    base = Baseline()
+    raw = text.split("\n")
     first = raw[0] if raw else ""
     for no, ln in enumerate(raw, 1):
         if ln.startswith(("<<<<<<<", "=======", ">>>>>>>")):
@@ -758,12 +803,13 @@ def parse_baseline(path):
 # 比较
 # ======================================================================================================
 class Finding(object):
-    def __init__(self, level, key, msg, details=None, hints=()):
-        self.level = level        # FAIL（绝对规则）/ WORSE（比基线差）/ BETTER（比基线好）
+    def __init__(self, level, key, msg, details=None, hints=(), lock=True):
+        self.level = level        # FAIL（绝对规则）/ WORSE（比基线差）/ BETTER（比基线好）/ WAIVED（基线守卫：被新 waiver 豁免的变差）
         self.key = key
         self.msg = msg
         self.details = details or []
         self.hints = hints
+        self.lock = lock          # 仅对 BETTER 有意义：check --strict-improve 是否强制把这条改善锁进基线
 
 
 def top_functions(info, threshold, limit=3):
@@ -809,6 +855,11 @@ def contributors(key, snap, base):
     elif key == "fn_max_lines":
         for name, n in sorted(snap.fns.items(), key=lambda kv: -kv[1])[:1]:
             out.append("%s  %d 行" % (name, n))
+    elif key == "fn_cap_lines":
+        rows = sorted(((n - base.fns.get(k, 0), k, n) for k, n in snap.fns.items() if n > base.fns.get(k, 0)),
+                      key=lambda r: (-r[0], r[1]))
+        for d, k, n in rows[:8]:
+            out.append("+%d  %s  (%d 行)" % (d, k, n))
     return out
 
 
@@ -831,7 +882,8 @@ def compare_file_moves(rel, r, b):
             out.append(Finding("WORSE", "file:" + rel, "%s：%s %d > 基线 %d（搬迁只许让已有文件变短、指标不许变差；往已有文件里搬东西不属于搬迁许可）" %
                                (rel, "行数" if k == "lines" else k, c, o), hints=("move", "force")))
         elif k == "lines" and c < o:
-            out.append(Finding("BETTER", "file:" + rel, "%s 变短了：%d 行 < 基线 %d 行" % (rel, c, o)))
+            out.append(Finding("BETTER", "file:" + rel, "%s 变短了：%d 行 < 基线 %d 行" % (rel, c, o),
+                               lock=o - c >= LOCK_SLACK_LINES))
     return out
 
 
@@ -848,7 +900,8 @@ def compare_fns_moves(snap, base):
             if n > o:
                 fs.append(Finding("WORSE", "fn:" + key, "函数 %s 变长了：%d 行 > 基线 %d 行" % (key, n, o), hints=("move", "force")))
             elif n < o:
-                fs.append(Finding("BETTER", "fn:" + key, "函数 %s 变短了：%d 行 < 基线 %d 行" % (key, n, o)))
+                fs.append(Finding("BETTER", "fn:" + key, "函数 %s 变短了：%d 行 < 基线 %d 行" % (key, n, o),
+                                  lock=o - n >= LOCK_SLACK_LINES))
             continue
         if key.split("::", 1)[0] in base.files:
             continue   # 已有文件里新冒出的 ≥100 行函数：由逐文件规则（fn_ge_100 / fn_max）报告
@@ -871,11 +924,9 @@ def compare_fns_moves(snap, base):
     return fs
 
 
-def compare(snap, base, moves=False):
+def absolute_findings(snap):
+    """绝对规则（不看基线、不可豁免）：必须为 0 的几项。compare 与 check-baseline 共用。"""
     fs = []
-    cur = snap.recs
-
-    # 1. 绝对规则（不看基线、不可豁免）
     if snap.forbidden:
         fs.append(Finding("FAIL", "forbidden_imports", "forbidden_imports: %d 处（必须为 0）" % len(snap.forbidden),
                           ["%s  import %s" % v for v in snap.forbidden], ("forbidden",)))
@@ -888,6 +939,15 @@ def compare(snap, base, moves=False):
     if snap.dups:
         fs.append(Finding("FAIL", "duplicate_basenames", "duplicate_basenames: %d 组（必须为 0）" % len(snap.dups),
                           ["%s  <-  %s" % (b, ", ".join(p)) for b, p in snap.dups], ("dup",)))
+    return fs
+
+
+def compare(snap, base, moves=False):
+    fs = []
+    cur = snap.recs
+
+    # 1. 绝对规则（不看基线、不可豁免）
+    fs.extend(absolute_findings(snap))
 
     # 2. 逐文件
     for rel in sorted(cur):
@@ -910,7 +970,8 @@ def compare(snap, base, moves=False):
             fs.append(Finding("WORSE", "file:" + rel, "%s 变长了：%d 行 > 上限 %d（基线 %d 行；超过 %d 行的文件不许再长）" %
                               (rel, r["lines"], cap, b.get("lines", 0), FILE_FREE_LINES), hints=("file", "force")))
         elif r["lines"] < b.get("lines", 0) and b.get("lines", 0) > FILE_FREE_LINES:
-            fs.append(Finding("BETTER", "file:" + rel, "%s 变短了：%d 行 < 基线 %d 行" % (rel, r["lines"], b["lines"])))
+            fs.append(Finding("BETTER", "file:" + rel, "%s 变短了：%d 行 < 基线 %d 行" % (rel, r["lines"], b["lines"]),
+                              lock=b["lines"] - r["lines"] >= LOCK_SLACK_LINES))
         if r["fn_ge_100"] > b.get("fn_ge_100", 0):
             fs.append(Finding("WORSE", "file:" + rel, "%s：≥100 行的函数 %d 个 > 基线 %d 个" % (rel, r["fn_ge_100"], b.get("fn_ge_100", 0)),
                               ["最长：" + top_functions(info, 100)], ("fn", "force")))
@@ -930,7 +991,8 @@ def compare(snap, base, moves=False):
             if n > o:
                 fs.append(Finding("WORSE", "fn:" + key, "函数 %s 变长了：%d 行 > 基线 %d 行" % (key, n, o), hints=("fn", "force")))
             elif n < o:
-                fs.append(Finding("BETTER", "fn:" + key, "函数 %s 变短了：%d 行 < 基线 %d 行" % (key, n, o)))
+                fs.append(Finding("BETTER", "fn:" + key, "函数 %s 变短了：%d 行 < 基线 %d 行" % (key, n, o),
+                                  lock=o - n >= LOCK_SLACK_LINES))
         for key in sorted(base.fns):
             if key not in snap.fns:
                 fs.append(Finding("BETTER", "fn:" + key, "函数 %s 不再是 ≥100 行（缩短、改名或已删除）" % key))
@@ -947,7 +1009,7 @@ def compare(snap, base, moves=False):
 
     # 5. 聚合指标
     cur_g = current_metrics(snap)
-    base_g = aggregate(base.files, len(base.dead))
+    base_g = aggregate(base.files, len(base.dead), base.fns)
     edge_mode = moves and base.edges is not None
     for key, mode in METRICS:
         if mode != "down" or key == "dead_toplevel_symbols":
@@ -959,7 +1021,7 @@ def compare(snap, base, moves=False):
             hint = "counter" if key in COUNTERS else "shape"
             fs.append(Finding("WORSE", key, "%s: %d > 基线 %d" % (key, c, o), contributors(key, snap, base), (hint, "force")))
         elif c < o:
-            fs.append(Finding("BETTER", key, "%s: %d < 基线 %d" % (key, c, o)))
+            fs.append(Finding("BETTER", key, "%s: %d < 基线 %d" % (key, c, o), lock=key in LOCKED_METRICS))
     if edge_mode:
         new_edges = sorted(snap.edge_set - base.edges)
         if new_edges:
@@ -969,7 +1031,7 @@ def compare(snap, base, moves=False):
 
 
 def print_findings(fs, limit_better=40):
-    order = {"FAIL": 0, "WORSE": 1, "BETTER": 2}
+    order = {"FAIL": 0, "WORSE": 1, "WAIVED": 2, "BETTER": 3}
     shown_better = 0
     for f in sorted(fs, key=lambda x: order[x.level]):
         if f.level == "BETTER":
@@ -1167,8 +1229,19 @@ def cmd_check(args):
         print("\n数字变好了：运行 `python3 scripts/ratchet.py update%s` 并提交基线，把成果锁住。" % (" --allow-moves" if moves else ""))
     elif moves:
         print("\n按搬迁规则没有变差：运行 `python3 scripts/ratchet.py update --allow-moves` 把基线更新为搬迁后的样子，与搬迁一起提交。")
+    locked = [f for f in better if f.lock]
+    if args.strict_improve and locked:
+        print("ratchet FAILED（--strict-improve：%d 处改善还没有锁进基线，会被之后新增的同类债务「花掉」；"
+              "运行 `python3 scripts/ratchet.py update%s` 并提交基线）" % (len(locked), " --allow-moves" if moves else ""))
+        if len(locked) != len(better):
+            for f in locked[:10]:
+                print("          必须锁定：" + f.msg)
+        return 1
     print("ratchet OK（%d 处改善待锁定）" % len(better))
-    return 1 if (better and args.strict_improve) else 0
+    if args.strict_improve and better:
+        print("其中 %d 处不强制：缩短不到 %d 行的文件 / 函数与长度类的派生指标随正常编辑波动，不要求每次都 update。"
+              % (len(better), LOCK_SLACK_LINES))
+    return 0
 
 
 def cmd_update(args):
@@ -1234,6 +1307,283 @@ def cmd_update(args):
     return 0
 
 
+# ======================================================================================================
+# 基线守卫：当前基线相对 REF 时刻的基线不许变差（堵「手改基线让 check 通过」）
+# ======================================================================================================
+NULL_SHA_RE = re.compile(r"^0{7,64}$")
+WAIVER_AMOUNT_RE = re.compile(r"(\d+)\s*>\s*基线\s*(\d+)")
+FILE_WAIVER_RE = re.compile(r"(\d+)\s*行\s*>\s*(?:上限|严格阈值|搬迁上限)")   # file:路径 类 waiver 的消息：「N 行 > 上限 / 严格阈值」
+LAYER_WAIVER_KEYS = ("layer_edges", "layer_violations", "layer_violating_files")
+GUARD_ROW_LIMIT = 8
+
+
+def gh_escape(text):
+    """GitHub Actions 工作流命令的转义（%、回车、换行）。"""
+    return text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+
+def guard_file_value(key):
+    """某个聚合指标在「一个基线文件行」上的取值；没有逐文件取值的指标返回 None。"""
+    if key in COUNTERS or key in ("fn_ge_50", "fn_ge_100", "fn_ge_200", "fn_lines_ge_100"):
+        return lambda r: r.get(key, 0)
+    if key == "files_ge_1000":
+        return lambda r: 1 if r.get("lines", 0) >= 1000 else 0
+    if key == "files_ge_2000":
+        return lambda r: 1 if r.get("lines", 0) >= 2000 else 0
+    if key == "max_file_lines":
+        return lambda r: r.get("lines", 0)
+    if key == "fn_max_lines":
+        return lambda r: r.get("fn_max", 0)
+    return None
+
+
+def guard_rows(key, ref, cur):
+    """指标变差时，列出是基线里的哪些行变大了（含 REF 里没有的新文件行）。"""
+    out = []
+    if key == "fn_cap_lines":
+        rows = sorted(((n - ref.fns.get(k, 0), k, ref.fns.get(k), n) for k, n in cur.fns.items() if n > ref.fns.get(k, 0)),
+                      key=lambda r: (-r[0], r[1]))
+        for d, k, o, n in rows[:GUARD_ROW_LIMIT]:
+            out.append("fn 行  +%d  %s  (%s -> %d 行)" % (d, k, "REF 里没有" if o is None else "%d" % o, n))
+        if len(rows) > GUARD_ROW_LIMIT:
+            out.append("……另有 %d 个函数行" % (len(rows) - GUARD_ROW_LIMIT))
+        return out
+    fv = guard_file_value(key)
+    if fv is None:
+        return out
+    top = None
+    if key in ("max_file_lines", "fn_max_lines"):
+        top = max([fv(r) for r in ref.files.values()] or [0])
+    rows = []
+    for rel in sorted(cur.files):
+        c = fv(cur.files[rel])
+        o = fv(ref.files[rel]) if rel in ref.files else 0
+        if top is not None and c <= top:
+            continue
+        if c > o:
+            rows.append((c - o, rel, o, c, rel not in ref.files))
+    rows.sort(key=lambda r: (-r[0], r[1]))
+    for d, rel, o, c, new in rows[:GUARD_ROW_LIMIT]:
+        if key in ("files_ge_1000", "files_ge_2000", "max_file_lines"):
+            before = ref.files[rel].get("lines", 0) if rel in ref.files else None
+            out.append("file 行  %s  %d 行（REF 里 %s）" % (rel, cur.files[rel].get("lines", 0),
+                                                       "没有这个文件行" if before is None else "%d 行" % before))
+        else:
+            out.append("file 行  +%d  %s  (%d -> %d)%s" % (d, rel, o, c, "  [REF 里没有这个文件行]" if new else ""))
+    if len(rows) > GUARD_ROW_LIMIT:
+        out.append("……另有 %d 个文件行" % (len(rows) - GUARD_ROW_LIMIT))
+    return out
+
+
+def baseline_guard(ref, cur):
+    """比较两份基线（ref = 比较基准里的，cur = 当前工作树里的）。返回 (findings, 新增 waiver, 删除的 waiver)。
+    只用全局合计 / 集合，不看逐文件行：搬迁与拆分提交会让逐文件行合法地增减、新增文件行。"""
+    fs = []
+    new_w = sorted((Counter(cur.waivers) - Counter(ref.waivers)).elements())
+    gone_w = sorted((Counter(ref.waivers) - Counter(cur.waivers)).elements())
+
+    def waiver_limit(*keys):
+        """新增 waiver 里点名了这些指标之一的：返回它们写明的最大数值（解析不出数值就当作不设上限）；没有就是 None。"""
+        limit, hit = 0, False
+        for w in new_w:
+            if len(w) > 1 and w[1] in keys:
+                hit = True
+                m = WAIVER_AMOUNT_RE.search(w[2] if len(w) > 2 else "")
+                limit = max(limit, int(m.group(1))) if m else float("inf")
+        return limit if hit else None
+
+    def worse(key, msg, rows, hints, value=None, waiver_keys=None):
+        lim = waiver_limit(*(waiver_keys or (key,)))
+        if lim is not None and (value is None or value <= lim):
+            fs.append(Finding("WAIVED", key, msg + "：已被新增的 waiver 豁免（需要人工评审）", rows))
+        else:
+            fs.append(Finding("WORSE", key, msg, rows, hints))
+
+    g_ref = aggregate(ref.files, len(ref.dead), ref.fns)
+    g_cur = aggregate(cur.files, len(cur.dead), cur.fns)
+    edges_known = ref.edges is not None and cur.edges is not None
+    for key, mode in METRICS:
+        if mode != "down" or key == "dead_toplevel_symbols":
+            continue
+        if edges_known and key in LAYER_METRICS:
+            continue
+        o, c = g_ref[key], g_cur[key]
+        if c > o:
+            worse(key, "%s: REF %d -> 当前 %d（+%d）" % (key, o, c, c - o), guard_rows(key, ref, cur),
+                  ("tamper", "force"), c)
+        elif c < o:
+            fs.append(Finding("BETTER", key, "%s: REF %d -> 当前 %d（%d）" % (key, o, c, c - o)))
+
+    # 逐文件行数上限只存在于基线的 file 行里（手改不会改变任何计数）：两边都有的文件，超过 500 行的部分之和不许变大
+    # （规则允许的任何改动——含搬迁——都不会让已有文件变长）。只看两边都有的文件：搬迁产生的新文件可以把几处搬来的块并在一起，
+    # 超出部分合法地变多；新文件行只受 MOVE_NEW_FILE_MAX_LINES 约束（和搬迁许可一致）。
+    def excess(r):
+        return max(0, r.get("lines", 0) - FILE_FREE_LINES)
+
+    def file_waived(rel):
+        for w in new_w:
+            if len(w) > 1 and w[1] == "file:" + rel:
+                m = FILE_WAIVER_RE.search(w[2] if len(w) > 2 else "")
+                if not m or cur.files[rel].get("lines", 0) <= int(m.group(1)):
+                    return True
+        return False
+
+    common_files = sorted(set(ref.files) & set(cur.files))
+    grown = [r for r in common_files if excess(cur.files[r]) > excess(ref.files[r])]
+    too_big_new = [r for r in sorted(set(cur.files) - set(ref.files)) if cur.files[r].get("lines", 0) > MOVE_NEW_FILE_MAX_LINES]
+    o = sum(excess(ref.files[r]) for r in common_files)
+    c = sum(excess(cur.files[r]) for r in common_files)
+    rows = ["file 行  +%d  %s  (%d -> %d 行)" % (excess(cur.files[r]) - excess(ref.files[r]), r,
+                                               ref.files[r].get("lines", 0), cur.files[r].get("lines", 0)) for r in grown]
+    rows += ["新文件行  %s  %d 行 > 新文件上限 %d（REF 里没有这一行）" % (r, cur.files[r].get("lines", 0), MOVE_NEW_FILE_MAX_LINES)
+             for r in too_big_new]
+    if grown or too_big_new:
+        msg = "lines_over_free（两边都有的文件超过 %d 行的部分之和）: REF %d -> 当前 %d（+%d）" % (FILE_FREE_LINES, o, c, c - o)
+        if too_big_new:
+            msg += "；另有 %d 个新文件行超过 %d 行" % (len(too_big_new), MOVE_NEW_FILE_MAX_LINES)
+        if all(file_waived(r) for r in grown + too_big_new):
+            fs.append(Finding("WAIVED", "lines_over_free", msg + "：已被新增的 waiver 豁免（需要人工评审）", rows[:GUARD_ROW_LIMIT]))
+        else:
+            fs.append(Finding("WORSE", "lines_over_free", msg, rows[:GUARD_ROW_LIMIT], ("tamper", "force")))
+    elif c < o:
+        fs.append(Finding("BETTER", "lines_over_free", "lines_over_free（两边都有的文件）: REF %d -> 当前 %d（%d）" % (o, c, c - o)))
+
+    if edges_known:
+        # 层间违规按文件计数，搬迁（每多一个 extension ViewController 文件就 +1）会让它合法地变多：
+        # 只比两边都有的文件，新文件带来的新依赖由三元组集合把关
+        common = sorted(set(ref.files) & set(cur.files))
+        lv_ref = sum(ref.files[r].get("layer_violations", 0) for r in common)
+        lv_cur = sum(cur.files[r].get("layer_violations", 0) for r in common)
+        lf_ref = sum(1 for r in common if ref.files[r].get("layer_violations", 0) > 0)
+        lf_cur = sum(1 for r in common if cur.files[r].get("layer_violations", 0) > 0)
+        for key, o, c in (("layer_violations", lv_ref, lv_cur), ("layer_violating_files", lf_ref, lf_cur)):
+            if c > o:
+                rows = ["file 行  +%d  %s  (%d -> %d)" % (cur.files[r].get("layer_violations", 0) - ref.files[r].get("layer_violations", 0),
+                                                         r, ref.files[r].get("layer_violations", 0), cur.files[r].get("layer_violations", 0))
+                        for r in common if cur.files[r].get("layer_violations", 0) > ref.files[r].get("layer_violations", 0)][:GUARD_ROW_LIMIT]
+                worse(key, "%s（两边都有的文件）: REF %d -> 当前 %d（+%d）" % (key, o, c, c - o), rows, ("tamper", "force"), c)
+            elif c < o:
+                fs.append(Finding("BETTER", key, "%s（两边都有的文件）: REF %d -> 当前 %d（%d）" % (key, o, c, c - o)))
+        new_edges = sorted(cur.edges - ref.edges)
+        if new_edges:
+            worse("layer_edges", "layer_edges: 出现了 REF 里没有的层间依赖（源层, 目标层, 类型）%d 个" % len(new_edges),
+                  ["%s -> %s  引用了 %s" % e for e in new_edges[:GUARD_ROW_LIMIT]], ("tamper", "force"),
+                  waiver_keys=LAYER_WAIVER_KEYS)
+        gone_edges = sorted(ref.edges - cur.edges)
+        if gone_edges:
+            fs.append(Finding("BETTER", "layer_edges", "layer_edges: 少了 %d 个层间依赖" % len(gone_edges)))
+
+    new_dead = sorted(cur.dead - ref.dead)
+    if new_dead:
+        worse("dead", "dead_toplevel_symbols: 基线里多了 %d 个 REF 里没有的死符号候选" % len(new_dead),
+              ["%s %s" % d for d in new_dead[:GUARD_ROW_LIMIT]], ("tamper", "force"))
+    gone_dead = sorted(ref.dead - cur.dead)
+    if gone_dead:
+        fs.append(Finding("BETTER", "dead", "dead_toplevel_symbols: 少了 %d 个（%s）" %
+                          (len(gone_dead), ", ".join(n for _, n in gone_dead[:6]) + (" …" if len(gone_dead) > 6 else ""))))
+    return fs, new_w, gone_w
+
+
+def git_run(args):
+    """在仓库根运行 git；git 不存在时返回 None。"""
+    try:
+        return subprocess.run(["git"] + list(args), cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    except OSError:
+        return None
+
+
+def is_shallow_repo():
+    r = git_run(["rev-parse", "--is-shallow-repository"])
+    if r is not None and r.returncode == 0 and r.stdout.strip() in (b"true", b"false"):
+        return r.stdout.strip() == b"true"
+    r = git_run(["rev-parse", "--git-dir"])        # 老版本 git 没有 --is-shallow-repository：看 .git/shallow
+    if r is None or r.returncode != 0:
+        return False
+    return os.path.exists(os.path.join(ROOT, r.stdout.decode("utf-8", "replace").strip(), "shallow"))
+
+
+def cmd_check_baseline(args):
+    ref = (args.base or "").strip()
+    if not ref:
+        print("check-baseline 需要 --base REF（比较基准：提交 / 分支 / 标签，例如 origin/main）。")
+        return 2
+    inside = git_run(["rev-parse", "--is-inside-work-tree"])
+    if inside is None or inside.returncode != 0 or inside.stdout.strip() != b"true":
+        print("check-baseline 需要 git 仓库（要从比较基准提交里读取基线文件）。")
+        return 2
+    if NULL_SHA_RE.match(ref):
+        print("SKIPPED  比较基准是全 0 的 SHA（分支的第一次推送）：没有可比较的基线，跳过基线守卫。")
+        if os.environ.get("GITHUB_ACTIONS") == "true":
+            print("::warning title=棘轮基线守卫被跳过::比较基准是全 0 的 SHA，没有可比较的基线")
+        return 0
+    resolved = git_run(["rev-parse", "--verify", "--quiet", ref + "^{commit}"])
+    if resolved is None or resolved.returncode != 0:
+        if is_shallow_repo():
+            print("比较基准 %r 在本仓库里取不到，而且这是浅克隆（shallow clone），无法判定。\n" % ref)
+            print("怎么办：\n  - " + HINTS["ref"])
+            return 2
+        print("SKIPPED  比较基准 %r 在本仓库里不存在（强推之后的旧提交 / 拼写错误？）：没有可比较的基线，跳过基线守卫。" % ref)
+        if os.environ.get("GITHUB_ACTIONS") == "true":
+            print("::warning title=棘轮基线守卫被跳过::比较基准 %s 不存在" % gh_escape(ref))
+        return 0
+    commit = resolved.stdout.decode("utf-8", "replace").strip()
+    rel = os.path.relpath(os.path.join(ROOT, args.baseline), ROOT).replace(os.sep, "/")
+    if rel.startswith(".."):
+        print("--baseline 必须在仓库里：%s" % args.baseline)
+        return 2
+    spec = "%s:./%s" % (commit, rel)
+    exists = git_run(["cat-file", "-e", spec])
+    if exists is None or exists.returncode != 0:
+        print("SKIPPED  比较基准 %s（%s）里还没有 %s（第一个带棘轮的提交）：没有可比较的基线，跳过基线守卫。" % (ref, commit[:10], rel))
+        return 0
+    shown = git_run(["show", spec])
+    if shown is None or shown.returncode != 0:
+        print("读取比较基准里的基线失败：%s" % spec)
+        return 2
+    try:
+        ref_base = parse_baseline_text(shown.stdout.decode("utf-8", "replace"), "%s:%s" % (commit[:10], rel))
+    except ValueError as e:
+        print("比较基准里的基线读不了（基线格式升级过？换一个更近的 --base）：%s" % e)
+        return 2
+    cur_path = os.path.join(ROOT, args.baseline)
+    if not os.path.exists(cur_path):
+        print("== 基线守卫：%s（%s）-> 当前工作树 ==" % (ref, commit[:10]))
+        print("FAIL    当前工作树里没有 %s，而比较基准里有：基线不能被删除（删掉它会让 check 无从比较）。" % rel)
+        return 1
+    try:
+        cur_base = parse_baseline(cur_path)
+    except ValueError as e:
+        print("基线读取失败：%s" % e)
+        return 2
+
+    print("== 基线守卫：%s（%s）的基线 -> 当前工作树的基线（全局合计，不看逐文件行）==" % (ref, commit[:10]))
+    fs, new_w, gone_w = baseline_guard(ref_base, cur_base)
+    fs.extend(absolute_findings(measure(ROOT)))
+    print_findings(fs)
+    if gone_w:
+        print("\nBETTER  删除了 %d 条豁免（waiver 行）：" % len(gone_w))
+        for w in gone_w:
+            print("          " + "  ".join(w))
+    if new_w:
+        print("\nWAIVER  新增了 %d 条豁免（waiver 行）——基线是靠 `update --force --reason` 放松的，需要人工评审这些理由是否站得住：" % len(new_w))
+        for w in new_w:
+            row = list(w) + [""] * (4 - len(w))
+            print("          %s  指标 %s  %s  理由：%s" % (row[0], row[1], row[2], row[3]))
+            if os.environ.get("GITHUB_ACTIONS") == "true":
+                print("::warning title=棘轮基线新增 waiver（需要人工评审）::%s" % gh_escape("指标 %s  %s  理由：%s" % (row[1], row[2], row[3])))
+    bad = [f for f in fs if f.level in ("FAIL", "WORSE")]
+    if bad:
+        print("\nbaseline guard FAILED（%d 处基线相对 %s 变差，%d 处违反绝对规则）" %
+              (len([f for f in bad if f.level == "WORSE"]), ref, len([f for f in bad if f.level == "FAIL"])))
+        return 1
+    if new_w and args.fail_on_new_waiver:
+        print("\nbaseline guard FAILED（--fail-on-new-waiver：新增了 %d 条 waiver）" % len(new_w))
+        return 1
+    print("\nbaseline guard OK（相对 %s 没有变差；%d 处改善，%d 条新增豁免，%d 条删除豁免）" %
+          (ref, len([f for f in fs if f.level == "BETTER"]), len(new_w), len(gone_w)))
+    return 0
+
+
 def cmd_docs(args):
     snap = measure(ROOT)
     problems = docs_drift(snap, ROOT)
@@ -1259,9 +1609,16 @@ def build_parser():
     sub.required = True
     p = sub.add_parser("check", help="与基线比较，变差退出 1")
     p.add_argument("--baseline", default=BASELINE_DEFAULT)
-    p.add_argument("--strict-improve", action="store_true", help="有未锁定的改善也失败")
+    p.add_argument("--strict-improve", action="store_true",
+                   help="改善必须锁定：计数类 / 函数与大文件个数 / 死符号 / 缩短 >= %d 行的改善没写进基线就失败（长度类的小幅波动不强制，见 --help 的「改善必须锁定」）" % LOCK_SLACK_LINES)
     add_move_args(p)
     p.set_defaults(fn=cmd_check)
+    p = sub.add_parser("check-baseline", help="基线守卫：当前基线文件相对 REF 时刻的基线文件不许变差（CI 用）")
+    p.add_argument("--base", required=True, metavar="REF",
+                   help="比较基准：提交 / 分支 / 标签（CI：push 取 github.event.before，PR 取 base.sha；本地预检常用 origin/main）")
+    p.add_argument("--baseline", default=BASELINE_DEFAULT)
+    p.add_argument("--fail-on-new-waiver", action="store_true", help="新增 waiver 行也失败（默认只醒目警告，留给人工评审）")
+    p.set_defaults(fn=cmd_check_baseline)
     p = sub.add_parser("update", help="把基线重写为当前值（只许变好）")
     p.add_argument("--baseline", default=BASELINE_DEFAULT)
     p.add_argument("--force", action="store_true", help="变差也写入（需要 --reason，会记 waiver）")
