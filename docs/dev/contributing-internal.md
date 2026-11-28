@@ -31,6 +31,7 @@
 
 1. **同步文档**：`docs/dev/modules.md` 对应文件章节；影响架构时 `docs/dev/architecture.md`；用户可见功能 `docs/user/usage.md`；版本变更 `CHANGELOG.md`。维护规则见 [index.md](../index.md)。
 2. 跑 `python3 scripts/ratchet.py check`（见 [build.md](build.md#棘轮检查结构只许变好)，不需要 Xcode，约 0.5 秒；CI 也会跑）：文件 / 函数长度、`globalVar` / `publicVar` / 服务定位器、手动加锁、`UserDefaults.standard`、注释掉的代码、TODO、层间引用、死符号都只许不变或变少。超过 500 行的文件不许再变长，新文件必须 ≤500 行且最长函数 ≤80 行——新逻辑放进新的小文件 / 小函数。数字**变好了**（出现 `BETTER`）就跑 `python3 scripts/ratchet.py update`，把 `scripts/ratchet-baseline.txt` 一起提交；`update` 只许变好，确属必要才 `--force --reason '原因'`（会留 waiver 记录）。改了 `modules.md` / `architecture.md` 里的行数 / 文件数，或增删了源文件，再跑 `python3 scripts/ratchet.py docs`，偏差为 0 才算同步完。
+   **搬迁提交**（拆文件、搬进包，只搬不改）走另一条路：`python3 scripts/check-move-only.py --worktree` 证明只是搬迁 → `python3 scripts/ratchet.py update --allow-moves`（`extension` 外壳之类的包装行用 `--allow` 逐类放行，两步参数相同）→ 普通 `check` 通过 → 搬迁与基线同一个提交；**搬与改必须分成两个提交**（改的那个按普通规则检查）。细则与局限见 [build.md](build.md#搬迁提交拆巨型文件把代码搬进包)。结构改动（同步文件夹迁移、搬进包）前后各用 `scripts/check-bundle-manifest.sh generate` 生成 Release bundle 清单再 `compare`，证明产物没变，清单不提交（见 [build.md](build.md#release-bundle-清单)）。
 3. 跑 `xcodebuild test`（见 [build.md](build.md#单元测试)）；构建 + 冒烟：打开目录、切四种视图、进出大图、缩放、视频、标签过滤（有 Xcode 环境时）。
 4. 在 `docs/session-log.md` 记录本次改动。
 

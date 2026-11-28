@@ -213,7 +213,9 @@ python3 scripts/ratchet.py check      # 与基线比较（CI 跑的就是它）
 python3 scripts/ratchet.py report     # 只看当前数字、最大文件 / 函数、层间引用、死符号候选，不判定
 python3 scripts/ratchet.py update     # 数字变好后锁定基线（只许变好，变差会拒绝）
 python3 scripts/ratchet.py docs       # modules.md / architecture.md 里的「（N 行）」「（N 文件）」「共 N 个 Swift 文件」与实际是否一致
-bash scripts/test-ratchet.sh          # 脚本自己的回归测试（在 /tmp 副本里制造违规，约 20 秒）
+python3 scripts/ratchet.py check --allow-moves                     # 搬迁预检（不写基线），见下「搬迁提交」
+python3 scripts/ratchet.py update --allow-moves [--allow REGEX]...  # 纯搬迁提交更新基线，见下「搬迁提交」
+bash scripts/test-ratchet.sh          # 脚本自己的回归测试（在 /tmp 副本里制造违规 / 改善 / 搬迁，约 45 秒）
 ```
 
 **输出怎么看**：`check` 先列 `FAIL`（绝对规则）、`WORSE`（比基线差）、`BETTER`（比基线好），每条后面缩进几行指出是哪个指标、哪个文件、基线值 → 当前值，最后一段「怎么办」按失败类型给出做法。退出码：0 通过；1 有变差；2 没有基线或基线读不了。有 `BETTER` 时通过，但会提示运行 `update` 把成果锁进基线（`check --strict-improve` 把未锁定的改善也当失败）。
@@ -230,7 +232,29 @@ bash scripts/test-ratchet.sh          # 脚本自己的回归测试（在 /tmp �
 
 **什么时候跑 `update`**：改动后 `check` 通过且出现 `BETTER`（比如删掉了死代码、缩短了函数），就运行 `update` 并把基线一起提交，把成果锁住。`update` 只在没有任何变差时才写；有变差（包括新文件超过严格阈值）就拒绝并列出原因，基线一个字节都不动。确属必要（例如拆分巨型文件时新文件超过阈值）才用 `update --force --reason '原因'`：变差也写入，并在基线里追加 `waiver` 行（日期、指标、增量、原因），`check` 每次会提示豁免记录条数，评审时要看一眼。
 
-**基线文件**：`scripts/ratchet-baseline.txt`，一个事实一行、按路径排序、tab 分隔——`file` 行（每个生产文件：行数、最长函数、≥50 / 100 / 200 行函数数，以及非零的各项计数）、`fn` 行（每个 ≥100 行的函数）、`dead` 行（每个死符号候选）、`waiver` 行。**没有全局汇总行**：全局数字由 `check` 按文件聚合得出，所以并行修改不同文件的人不会在基线里撞同一行。真撞上（合并冲突）时取任一边，再跑一次 `update` 即可。
+**基线文件**：`scripts/ratchet-baseline.txt`，一个事实一行、按路径排序、tab 分隔——`file` 行（每个生产文件：行数、最长函数、≥50 / 100 / 200 行函数数，以及非零的各项计数）、`fn` 行（每个 ≥100 行的函数：`路径::函数名`、行数、限定名「所属类型.函数名」，限定名供搬迁许可跨文件认领）、`edge` 行（层间违规的去重三元组：源层、目标层、类型名，供搬迁许可判定）、`dead` 行（每个死符号候选）、`waiver` 行。**没有全局汇总行**：全局数字由 `check` 按文件聚合得出，所以并行修改不同文件的人不会在基线里撞同一行。真撞上（合并冲突）时取任一边，再跑一次 `update` 即可。
+
+### 搬迁提交（拆巨型文件、把代码搬进包）
+
+这类提交不改任何一行逻辑，却会被「新文件严格阈值」和「按 `文件::函数名` 记的函数基线」判成变差，每次都 `--force` 又会让 waiver 失去意义。所以有**搬迁许可**：一批被 [`check-move-only.py`](#搬迁校验move-only) 证明为纯搬迁的改动，可以不用 `--force` 更新基线，判定换成搬迁规则。**在提交之前**按这个顺序做：
+
+```bash
+python3 scripts/check-move-only.py --worktree --allow '^extension Foo \{$' --allow '^\}$'   # 1 证明只是搬迁（需要 extension 外壳时才加 --allow）
+python3 scripts/ratchet.py update --allow-moves --allow '^extension Foo \{$' --allow '^\}$'  # 2 按搬迁规则判定并写基线（--allow 与第 1 步相同；先用 check --allow-moves 预检也行）
+python3 scripts/ratchet.py check                                                                # 3 普通 check 必须通过
+# 4 搬迁与基线同一个提交；验证照常：Debug + Release 编译、xcodebuild test、check-localization.py、check-public-hygiene.sh
+```
+
+第 2 步内部会再跑一遍第 1 步（`--worktree --require-changes`）：不是纯搬迁、或工作树里没有待提交的搬迁改动（搬迁已经提交了）就拒绝，所以不能先提交再空手拿许可。搬迁规则（常量在 `scripts/ratchet.py` 顶部）：
+
+1. **全局合计不许变差**：各计数类指标、`files_ge_*`、`fn_ge_*`、`fn_max_lines`、`max_file_lines` 与普通规则相同。例外只有 `layer_violations` / `layer_violating_files`：它们按文件计数，每多一个 `extension ViewController` 的文件就机械地 +1，所以搬迁时改按「不同的（源层、目标层、类型）三元组集合不许变大」判——搬进新文件而不产生新的层间依赖就通过，把高层代码搬进低层目录（产生新三元组）就拒绝。
+2. **已有文件**的行数不许变长、各项指标不许变差：往已有文件里搬东西不属于搬迁许可（拆文件的落点应当是新文件）。
+3. **新文件**可以承接搬来的计数与函数，但行数上限 `MOVE_NEW_FILE_MAX_LINES`（1200；研究里拆分图的最大落点是 `FileTransfer.swift` 约 1200 行，更大说明拆得不够细）。注意与规则 1 叠加：新文件 ≥1000 行会让 `files_ge_1000` 多一个，除非原文件同时降到 1000 行以下。
+4. ≥100 行的函数按「所属类型.函数名」（`extension ViewController` 里的函数与 `class ViewController` 里的同名函数算同一个）跨文件认领基线里已不在原位置的函数，行数不许变多；认领不到（搬迁凭空多出长函数）就拒绝。
+5. 禁用 import、同步根杂散文件、重名文件这类必须为 0 的绝对规则**不因搬迁豁免**（`import AppKit` 搬进 `Packages/PixyCore/Sources` 仍然失败；`move-only` 会忽略 import 行，所以这一道要靠棘轮）。
+6. 通过后基线照常逐文件逐函数写回。
+
+**搬迁许可的局限**：move-only 只证明「没有新增 / 删除 / 修改的代码行」（见下一节的局限），不证明语义等价；放行靠的是编译 + 测试 + 评审看 diff。「先搬后改」分成两个提交没有被绕过：改的那个提交按普通规则（函数不许变长、计数不许变多）检查，move-only 对它必然失败，拿不到搬迁许可；但普通规则看不见「指标不变的逻辑改动」，那只能靠评审与测试。
 
 **局限**（启发式指标的误判会进基线、不阻塞，只保证「不再变多」）：
 - 函数是「去注释 / 字符串 + 括号配对」解析的，不是 SwiftSyntax；闭包、计算属性、`subscript` 不算函数。
@@ -238,6 +262,39 @@ bash scripts/test-ratchet.sh          # 脚本自己的回归测试（在 /tmp �
 - 死符号 = 顶层声明名在全工程（含测试）里只出现 1 次，不处理 `#selector` / storyboard / 反射，只是候选；新增的候选会被点名，确认是误判才用 `update --force`。
 - 注释掉的代码是行级正则启发式，会有误报，只用来「不许增加」，不能和别的口径的数字对账。
 - 只统计 `FlowVision/Sources` 与 `Packages/*/Sources` 下的 `.swift`；`PixyTests`、`scripts/`、`docs/`、`.build/`、`dist/` 不统计（测试只作死符号的引用语料）。
+
+## 搬迁校验（move-only）
+
+`scripts/check-move-only.py`（python3 标准库，macOS 自带的 3.9 与 ubuntu 都能跑；回归测试 `bash scripts/test-check-move-only.sh`）证明一次提交 / 一批改动**只是搬代码**：取改动里「删除的行」与「新增的行」，各自归一化后做**多重集合**比较，差集必须为空。
+
+```bash
+python3 scripts/check-move-only.py                         # 检查 HEAD~1..HEAD
+python3 scripts/check-move-only.py --range A..B            # 任意范围（A...B 取 merge-base；只写一个提交号 = 该提交与其父提交）
+python3 scripts/check-move-only.py --worktree              # 工作树 + 暂存区相对 HEAD 的改动，含未跟踪的新文件（提交之前用）
+python3 scripts/check-move-only.py --worktree --allow '^extension Foo \{$' --allow '^\}$'   # 放行指定的包装行
+```
+
+- **范围**：默认只看 `FlowVision/Sources` 与 `Packages/*/Sources` 下的 `.swift`（`--paths` 覆盖，每一段可含通配）；其它文件的改动、二进制文件的改动被忽略。
+- **归一化**：去首尾空白，行内连续空白折叠（双引号字符串里的内容原样保留）；忽略空行、`import` 行、`// MARK:` 行、文件头注释块（Xcode 模板的空 `//`、文件名、项目名、`Created by`）；声明行里的访问级别关键字（`private` `fileprivate` `internal` `public` `open` `package`，含 `private(set)`）被去掉，所以只加 / 只去 `public` 算同一行。**普通注释和代码一律不忽略。**
+- **`--allow REGEX`**：放行搬迁带来的额外行（`extension Foo {` 外壳与对应的 `}`、`public init` 之类）；匹配归一化后的行或折叠空白后的原行，删除侧和新增侧都适用；能匹配空串或随便一行的正则（如 `.*`、`.`）会被拒绝。被放行的行在输出里**单独列出**（按正则分类计数，带文件与行号），评审时核对数量是否合理（N 个外壳对应 N 个 `}`）。
+- **输出**：通过 / 不通过；涉及的文件、搬动的行数、忽略的各类行数；不通过时列出「只在删除侧」「只在新增侧」的行（带文件与行号，默认各列 20 条，`--limit N` / `--all` 调整）。退出码：0 通过，1 不通过，2 用法 / 环境错误。
+
+**局限**：这是行的多重集合比较，**不是语义等价证明**——它看不见顺序：同一文件里两行对调、把一行搬进另一个函数 / 另一个 `if` 里、改掉多行字符串里的相对缩进，都会通过。所以它只是门禁的一半：搬迁提交仍要编译 + 跑测试，并用 `git diff --color-moved=dimmed-zebra` 看一眼被搬走的块是否整块连续、落点是否合理。`--allow` 是评审要盯的口子。
+
+## Release bundle 清单
+
+`scripts/check-bundle-manifest.sh` 把 `Pixy.app` 的文件清单、资源哈希、`Info.plist` 键值固化成一份确定性的文本，再逐项比较，用来证明「结构改动（同步文件夹迁移、搬进包……）没有改产物」。只用 macOS 自带工具（`lipo`、`assetutil`）与 python3 标准库，输出与 `LANG` 无关；回归测试 `bash scripts/test-check-bundle-manifest.sh`。
+
+```bash
+scripts/check-bundle-manifest.sh generate <Pixy.app> > /tmp/before.txt     # 清单输出到 stdout
+scripts/check-bundle-manifest.sh compare <A> <B> [--ignore-plist-key KEY]...  # A / B 可以是 .app 目录或清单文件；一致 0，有差异 1，用法错误 2
+```
+
+**标准流程**（每次结构改动前后各一份，**清单不要提交进仓库**）：① 改动前构建 Release（命令见上面「构建步骤」；与 `scripts/release.sh --unsigned` 同参数），`generate` 到 `/tmp/before.txt`；② 做结构改动，重新构建 Release（到另一个 DerivedData 目录或覆盖原目录）；③ `compare /tmp/before.txt <新产物>`，一致才算「产物没变」；有意的变化（版本号 / build 号）用 `--ignore-plist-key CFBundleVersion` 等排除。
+
+**清单里记什么**（每行：相对路径、标记、字段；按字节序排序）：`D` 目录；`L` 符号链接及其目标（不跟随，符号链接环不会卡住）；`F` 普通文件，按类型记——非 Mach-O 的资源（`.strings`、xib 编译出的 `.nib`、`.json`、图片……）记内容 sha256；Mach-O 可执行与动态库**只记架构**（`lipo -archs`，没有 `lipo` 时读头部），不记内容（每次构建都变）；`Info.plist` 不记哈希，展开成键路径 = 值（排序）；`*.car` 记 `assetutil -I` 去掉 `Timestamp` 行后的哈希；`_CodeSignature` 里的文件只记存在；没权限读的文件只记错误名；`K` 是 `Contents/Frameworks` 下的全部条目名。`.DS_Store` 不记。
+
+**为什么 `Assets.car` 与 storyboard 编译产物不直接记哈希**（实测：同一份源码连续构建两次，这几类文件的字节就不同）：`Assets.car` 只差一个时间戳，所以改记去掉时间戳的 `assetutil` 输出的哈希；`Main.storyboardc` 里的 `.nib` 每次构建对象编号都被重排（连大小都会变），只能记存在，其中的 `Info.plist` 把 UUID 抹成 `<uuid>` 后比较。**局限**：因此清单看不出「改了某个界面布局 / 改了代码」，只回答「文件集合、资源内容、`Info.plist`、框架、架构有没有变」；不看 quarantine 等扩展属性。
 
 ## 常见构建问题
 

@@ -6,6 +6,16 @@
 
 ## [Fork] 未发布
 
+### 内部：move-only 校验、Release bundle 清单，以及棘轮的「搬迁许可」
+
+架构降熵的安全网又补三样，为后面「拆巨型文件、搬进 `PixyCore` 包」这类只搬不改的提交准备：
+
+- **`scripts/check-move-only.py`**：证明一次提交 / 一批改动只是搬代码。取 `HEAD~1..HEAD`、`--range A..B` 或 `--worktree`（含未跟踪的新文件）里 `FlowVision/Sources` 与 `Packages/*/Sources` 下 `.swift` 的「删除行」与「新增行」，归一化（折叠空白、忽略空行 / `import` / `// MARK:` / 文件头注释、去掉声明行的访问级别关键字）后做多重集合比较，差集必须为空；`--allow '正则'` 逐类放行 `extension` 外壳之类的包装行并单独列出。自带回归测试 `scripts/test-check-move-only.sh`（113 条断言：纯搬迁、改一个字符、两个函数换顺序、只加 `public` / `import`、改名、删一行、整文件拆成两个、缩进整体变化、CRLF、`--allow`、`--worktree`、路径含空格 / 中文 / glob 字符、二进制不崩等）。
+- **`scripts/check-bundle-manifest.sh`**：`generate <Pixy.app>` 把 bundle 的文件清单、非 Mach-O 资源的 sha256、Mach-O 的架构、`Info.plist` 键值、框架名固化成确定性文本，`compare <A> <B>` 逐项比较，用来证明结构改动没改产物（清单不提交，每次前后各生成一份）。真实的 Release 产物（通用二进制，带 FFmpeg 框架）清单是 588 项路径、243 个 plist 键、9 个框架条目，对同一个产物生成两次逐字节相同；同一份源码连续构建两次的清单比较结果一致。实测同一份源码两次构建的 `Assets.car`（只差时间戳）与 storyboard 编译出的 `.nib`（对象编号被重排，连大小都不同）字节不相同，所以前者改记去掉时间戳的 `assetutil` 摘要、后者只记存在。自带回归测试 `scripts/test-check-bundle-manifest.sh`（95 条断言）。
+- **棘轮的搬迁许可**：`python3 scripts/ratchet.py update --allow-moves [--allow REGEX]...`（`check --allow-moves` 只预检）。仅当 `check-move-only.py --worktree` 通过时，才改按搬迁规则判定：全局合计不许变差、已有文件不许变长 / 变差、新文件 ≤1200 行、≥100 行的函数按「所属类型.函数名」跨文件认领基线、禁用 import 等绝对规则不豁免，不再需要 `--force`。层间违规（按文件计数，每多一个 `extension ViewController` 文件就 +1）在搬迁许可下改按去重三元组判定，所以基线新增了 `edge` 行，`fn` 行多了「所属类型.函数名」一列；旧格式基线仍可读。`scripts/test-ratchet.sh` 从 109 条增加到 181 条断言，覆盖纯搬迁、夹带改动、夹带新引用、新文件超限、`import AppKit` 搬进包、搬进已有文件、方法搬进 `extension`、搬进更低层产生新依赖、先搬后改、旧格式基线等。
+
+**用户可见行为不变，没有改任何应用代码。** 局限：move-only 是行的多重集合比较，**不证明语义等价**——它看不见顺序（同一文件里两行对调、把一行搬进另一个函数都会通过），`--allow` 也是评审要盯的口子；它只证明「没有新增 / 删除 / 修改的代码行」，搬迁提交仍要编译、跑测试并看 diff。bundle 清单看不出代码和 storyboard 布局的变化。流程与细则见 [docs/dev/build.md](docs/dev/build.md#搬迁提交拆巨型文件把代码搬进包)。
+
 ### 内部：结构棘轮 `scripts/ratchet.py`（只许变好、不许变坏的结构指标检查）
 
 Pixy 是单一 app target，编译器管不到「文件多长、谁用了谁」，巨型文件与全局状态只会越积越多。现在 `python3 scripts/ratchet.py check` 把能数的东西数出来，与提交进仓库的基线 `scripts/ratchet-baseline.txt` 比，**不变或变好通过，变差失败**：文件与函数长度（HEAD：最大文件 2948 行、≥1000 行文件 10 个、≥100 行函数 51 个）、`globalVar` 456 / `publicVar` 952 / 服务定位器 215 处引用、`fileDB.lock()/unlock()` 193 处、`UserDefaults.standard` 173 处、注释掉的代码 872 行、TODO 14、层间引用 34 处、死的顶层符号候选 23 个等；新文件走严格阈值（≤500 行、最长函数 ≤80 行）；`PixyCore` 等包路径里禁用 `import AppKit` 等系统框架（包目前不存在，规则已预先生效）。`update` 只许基线变好，确属必要才 `--force --reason`（在基线里留 waiver 记录）；`docs` 检查 `modules.md` / `architecture.md` 里的行数、文件数与实际的偏差（先把 9 处旧数字改正，现在为 0）。接进 `ci.yml`（ubuntu，不占 macOS 配额，全工程约 0.5 秒），自带回归测试 `scripts/test-ratchet.sh`（在 /tmp 临时副本里制造违规与改善、改错文档数字，109 条断言覆盖每一种的反应）。
