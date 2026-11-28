@@ -55,3 +55,11 @@ jobs:
 
       - name: Test the preference-keys check
         run: bash scripts/test-check-prefs-keys.sh
+
+      # P3 拆巨型文件的门禁（move-only 校验、bundle 清单）自己的回归测试：只依赖 bash + git + python3，约 10 秒。
+      # 门禁脚本悄悄退化比没有门禁更糟，所以它们的测试也进 CI。
+      - name: Test the move-only check
+        run: bash scripts/test-check-move-only.sh
+
+      - name: Test the bundle manifest check
+        run: bash scripts/test-check-bundle-manifest.sh

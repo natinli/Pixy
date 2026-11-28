@@ -16,21 +16,30 @@
 识别的写法（均在去掉注释、屏蔽字符串内容之后匹配，所以注释 / 字符串里的相似文字不会误报）
   * `UserDefaults.standard.<方法>(… forKey: <key>)`，方法含 set / setValue / value / object / string / array /
     stringArray / data / bool / integer / float / double / url / dictionary / removeObject / setEnum / enumValue；
-  * 局部或成员变量持有 `UserDefaults.standard`（`let defaults = UserDefaults.standard`）后的 `defaults.<方法>(…)`，
-    以及 `UserDefaults(suiteName: …)` 接收者、`extension UserDefaults` 里的 `self.<方法>(…)`；
+  * 变量 / 属性持有 `UserDefaults.standard`（`let defaults = UserDefaults.standard`，别名在全工程里通用）后的
+    `defaults.<方法>(…)`、`self.defaults.<方法>(…)`、`x.defaults.<方法>(…)`，以及 `UserDefaults(suiteName: …)`
+    （含 `.init`、`?` / `!` 解包）接收者、`extension UserDefaults` 里的 `self.<方法>(…)`；
   * 包装函数的调用点：`saveToUserDefaults(withKey: <key>)` / `loadFromUserDefaults(withKey: <key>)`
     （包装函数内部把参数原样转手的那一处按「转手」放过，见 PASS_THROUGH_FUNCS）；
   * `persistentDomain(forName: …)?["key"]` 下标读取；
   * <key> 可以是字符串字面量、`"前缀" + 变量` / `"前缀\\(变量)"`（动态键族）、对 `static let x = "字面量"` 常量的引用
     （按最后一个名字在全工程里唯一解析），或 SettingsKey 枚举（见 KEY_ENUMS）的 `.成员`；
-  * `register(defaults:)` / `@AppStorage` 等目前没有用到的写法一律报错（UNSUPPORTED_FORMS），出现时先扩展本脚本再放行。
+  * `register(defaults:)` / `@AppStorage` 等目前没有用到的写法一律报错（UNSUPPORTED_FORMS），出现时先扩展本脚本再放行；
+  * **兜底（fail-closed）**：源码里出现的每一个 `UserDefaults` 标识符都必须落在上面这些能追踪的位置之一
+    （`UserDefaults.standard.<方法>(`、`let x = UserDefaults.standard`、`UserDefaults(suiteName:)` 接收者 / 别名、
+    `extension UserDefaults`）；写在形参 / 属性 / 返回值类型里（`func f(_ d: UserDefaults)`、`let defaults: UserDefaults`）、
+    `UserDefaults.standard` 被当实参传递、`addObserver` / `removePersistentDomain` 之类，都算「无法追踪的位置」直接报错——
+    否则那里的 `d.set(…, forKey: "新key")` 会悄悄漏过。确需如此（如 P6 的 SettingsStore 注入 `defaults`）时在
+    INJECTED_RECEIVERS 里登记那个文件与接收者名字，评审时看得到。
 
 扩展点（P6 引入 SettingsKey 枚举之后）：KEY_ENUMS 里列出的枚举，其 `case x` / `case x = "key"` 的 rawValue 即固定 key，
 `static let …Prefix = "…"` 即动态前缀；key 实参写 `.x` / `SettingsKey.x` 会按枚举解析，写 `key.rawValue` 视为转手。
 
 局限：这是「去注释 / 屏蔽字符串 + 正则 + 括号配对」的启发式，不是 SwiftSyntax——看不到推断出来的接收者
-（`let d: UserDefaults = makeDefaults()` 之后的 `d.set(...)`），也不展开 `forKey: cond ? "a" : "b"` 这种表达式
-（后者会因无法解析而失败，不会悄悄漏掉）。PixyTests 里的隔离 suite 不在扫描范围。
+（`let d = makeDefaults()` 之后的 `d.set(...)`；`makeDefaults()` 返回类型里写了 `UserDefaults` 会被兜底规则拦下），
+也不展开 `forKey: cond ? "a" : "b"` 这种表达式（后者会因无法解析而失败，不会悄悄漏掉）。别名按名字全工程通用：
+别处某个变量也叫 `defaults` 且有 `set(_:forKey:)` 时会被当成 UserDefaults（宁可误报不漏报）。
+PixyTests 里的隔离 suite 不在扫描范围。
 
 用法
   check-prefs-keys.py                   与冻结清单比较（CI 用）。0 一致；1 有不一致；2 用法 / 环境错误。
@@ -66,6 +75,10 @@ WRAPPER_CALLS = {"saveToUserDefaults": "withKey", "loadFromUserDefaults": "withK
 PASS_THROUGH_FUNCS = frozenset(["saveToUserDefaults", "loadFromUserDefaults", "setEnum", "enumValue"])
 # 其 case / Prefix 常量即 key 的枚举（P6 之后的 SettingsKey）
 KEY_ENUMS = ("SettingsKey",)
+# 允许「UserDefaults 出现在无法追踪的位置」的文件，及其里面持有 UserDefaults 的接收者名字（P6 的 SettingsStore 注入
+# `defaults` 时登记：{"FlowVision/Sources/Common/SettingsStore.swift": ("defaults",)}）。登记即承诺这个文件里
+# 所有读写都经过 SettingsKey 枚举，评审时要核对。
+INJECTED_RECEIVERS = {}
 # 出现就报错的写法：目前没有用到，用到时必须先扩展本脚本
 UNSUPPORTED_FORMS = (
     (re.compile(r"\.register\s*\(\s*defaults\s*:"), "UserDefaults.register(defaults:) 的 key 字典"),
@@ -317,7 +330,31 @@ def source_files(root):
 CONST_RE = re.compile(r"\b(?:let|var)\s+([A-Za-z_]\w*)\s*(?::\s*String\s*)?=\s*(?=\")")
 ALIAS_RE = re.compile(
     r"\b(?:let|var)\s+([A-Za-z_]\w*)\s*(?::\s*UserDefaults\s*)?=\s*"
-    r"(?:UserDefaults\.standard\b|UserDefaults\s*\(\s*suiteName\b)")
+    r"(?:UserDefaults\s*\.\s*standard\b|UserDefaults\s*(?:\.\s*init\s*)?\(\s*suiteName\b)")
+def alias_names(masked):
+    """`let x = UserDefaults.standard` / `var x: UserDefaults = UserDefaults(suiteName: …)!` 绑定的名字。
+    初始值只是 UserDefaults 本身才算别名：`let v = UserDefaults.standard.value(forKey: …) as? Bool` 绑定的是读出来的值，不是别名。"""
+    out = set()
+    for m in ALIAS_RE.finditer(masked):
+        end = m.end()
+        if masked[end - 8:end] == "standard":
+            tail = end
+        else:                                                    # suiteName 形式：越过整个括号
+            open_idx = masked.find("(", m.start(1))
+            close = matching_paren(masked, open_idx)
+            if close < 0:
+                continue
+            tail = close + 1
+        rest = re.match(r"\s*[?!]?\s*(\S?)", masked[tail:tail + 40])
+        if rest and rest.group(1) == ".":
+            continue
+        out.add(m.group(1))
+    return out
+
+
+# 紧挨在 `UserDefaults` 之前的别名绑定：`let x = ` / `var x: UserDefaults = `
+ALIAS_BIND_BEFORE = re.compile(r"\b(?:let|var)\s+\w+\s*(?::\s*UserDefaults\s*)?=\s*$")
+TYPE_ANNOT_BEFORE = re.compile(r"\b(?:let|var)\s+\w+\s*:\s*$")
 FUNC_RE = re.compile(r"\bfunc\s+([A-Za-z_]\w*)")
 ENUM_RE_T = r"\benum\s+(%s)\b[^{]*\{"
 
@@ -407,7 +444,15 @@ def eval_key(expr, consts, enum_members, enclosing_func):
             return ("prefix", text) if text else ("unresolved", "以插值开头的动态 key，没有可识别的前缀")
         return "unresolved", "字符串后面跟着无法识别的表达式"
     if e.endswith(".rawValue"):
-        return "pass", None
+        base = re.sub(r"\s*\.\s*rawValue$", "", e)
+        if re.match(r"^[a-z_]\w*$", base):          # `key.rawValue`：形参 / 局部变量，原样转手（SettingsStore 的写法）
+            return "pass", None
+        mm = re.match(r"^(?:([A-Za-z_]\w*)\s*\.\s*)([A-Za-z_]\w*)$", base)
+        if mm and mm.group(1) in KEY_ENUMS:
+            if mm.group(2) in enum_members:
+                return "fixed", enum_members[mm.group(2)]
+            return "unresolved", "找不到对应的 SettingsKey 成员 %s" % mm.group(2)
+        return "unresolved", "枚举的 rawValue 做 key：先把该枚举加进 KEY_ENUMS，或改成字符串字面量"
     m = ENUM_MEMBER.match(e)
     if m and (m.group(1) is None or m.group(1) in KEY_ENUMS):
         name = m.group(2)
@@ -451,13 +496,21 @@ def extract(root):
 
     method_alt = "|".join(KEY_METHODS)
     wrapper_alt = "|".join(WRAPPER_CALLS)
+    # 别名（`let defaults = UserDefaults.standard`）按名字在全工程通用：持有它的常常是别的文件里的属性 / 全局变量
+    global_aliases = set()
     for rel, code, masked, offsets in files_data:
-        aliases = set(m.group(1) for m in ALIAS_RE.finditer(masked))
-        recv = [r"UserDefaults\s*\.\s*standard", r"UserDefaults\s*\(\s*suiteName\s*:[^)]*\)"]
-        recv += [r"\b%s" % re.escape(a) for a in sorted(aliases)]
+        global_aliases.update(alias_names(masked))
+    for rel, code, masked, offsets in files_data:
+        injected = INJECTED_RECEIVERS.get(rel, ())
+        names = sorted(global_aliases | set(injected))
+        direct = [r"UserDefaults\s*\.\s*standard",
+                  r"UserDefaults\s*(?:\.\s*init\s*)?\(\s*suiteName\s*:[^)]*\)\s*[?!]?"]
         if re.search(r"\bextension\s+UserDefaults\b", masked):
-            recv.append(r"\bself")
-        call_re = re.compile(r"(?<![\w.])(?:%s)\s*\.\s*(?:%s)\s*\(" % ("|".join(recv), method_alt))
+            direct.append(r"\bself")
+        tail = r"\s*\.\s*(?:%s)\s*\(" % method_alt
+        call_res = [re.compile(r"(?<![\w.])(?:%s)%s" % ("|".join(direct), tail))]
+        if names:     # 别名前面允许有成员访问链：self.defaults.set / holder.defaults.set
+            call_res.append(re.compile(r"(?<!\w)(?:%s)\s*[?!]?%s" % ("|".join(re.escape(a) for a in names), tail)))
         wrap_re = re.compile(r"\b(%s)\s*\(" % wrapper_alt)
         funcs = [(m.start(), m.group(1)) for m in FUNC_RE.finditer(masked)]
         func_pos = [p for p, _ in funcs]
@@ -486,8 +539,13 @@ def extract(root):
             elif kind == "unresolved":
                 findings.unresolved.append((rel, line, " ".join(expr.split()), val))
 
-        for m in call_re.finditer(masked):
-            handle(m.end() - 1, "forKey", m.start())
+        seen_calls = set()
+        for call_re in call_res:
+            for m in call_re.finditer(masked):
+                if m.end() in seen_calls:        # 同一个调用被两条正则各匹配一次
+                    continue
+                seen_calls.add(m.end())
+                handle(m.end() - 1, "forKey", m.start())
         for m in wrap_re.finditer(masked):
             before = masked[max(0, m.start() - 12):m.start()]
             if re.search(r"\bfunc\s+$", before):
@@ -510,7 +568,41 @@ def extract(root):
         for rx, what in UNSUPPORTED_FORMS:
             for m in rx.finditer(masked):
                 findings.unsupported.append((rel, line_of(offsets, m.start()), what))
+        if not injected:
+            for pos, what in untracked_mentions(code, masked, method_alt):
+                findings.unsupported.append((rel, line_of(offsets, pos), what))
     return findings
+
+
+def untracked_mentions(code, masked, method_alt):
+    """兜底：`UserDefaults` 标识符出现在脚本追踪不到的位置时返回 [(下标, 说明)]。见文件头「兜底」。"""
+    follow_ok = re.compile(r"\s*\.\s*(?:%s|synchronize|persistentDomain|register|dictionaryRepresentation)\b" % method_alt)
+    out = []
+    for m in re.finditer(r"\bUserDefaults\b", masked):
+        pos, end = m.start(), m.end()
+        pre = masked[max(0, pos - 120):pos]
+        snippet = " ".join(code[pos:pos + 60].split())
+        if re.search(r"\bextension\s+$", pre):
+            continue
+        if TYPE_ANNOT_BEFORE.search(pre) and re.match(r"\s*=\s*UserDefaults\b", masked[end:end + 40]):
+            continue                                              # `let d: UserDefaults = UserDefaults…` 里的类型标注
+        std = re.match(r"\s*\.\s*standard\b", masked[end:end + 40])
+        if std:
+            if follow_ok.match(masked, end + std.end()) or ALIAS_BIND_BEFORE.search(pre):
+                continue
+            out.append((pos, "UserDefaults.standard 被当实参 / 返回值传递，或接了没有识别的方法（无法追踪 key）：%s" % snippet))
+            continue
+        suite = re.match(r"\s*(?:\.\s*init\s*)?\(\s*suiteName\b", masked[end:end + 60])
+        if suite:
+            if ALIAS_BIND_BEFORE.search(pre):
+                continue
+            close = matching_paren(masked, masked.find("(", end))
+            if close >= 0 and re.match(r"\s*[?!]?\s*\.\s*(?:%s)\s*\(" % method_alt, masked[close + 1:close + 40]):
+                continue                                          # `UserDefaults(suiteName: …)?.set(…)`：由调用正则接住
+            out.append((pos, "UserDefaults(suiteName:) 没有被别名 / 直接调用接住（无法追踪 key）：%s" % snippet))
+            continue
+        out.append((pos, "UserDefaults 出现在无法追踪的位置（形参 / 属性 / 返回值类型、.init、实参……；key 读写看不见）：%s" % snippet))
+    return out
 
 
 # ======================================================================================================

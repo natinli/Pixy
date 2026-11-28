@@ -153,6 +153,7 @@ assert_out "  统计涉及的文件" "涉及 2 个文件（新增 1、修改 1�
 assert_out "  统计搬动的行" "搬动的行：4"
 assert_out "  说明忽略了什么" "忽略："
 assert_no_out "  没有差异段" "只在删除侧"
+assert_no_out "  纯搬迁（原文件只删、落点文件只加）不出现「又删又加」提示" "既被删除又被新增"
 
 new_case move_swap   # 两个函数交换顺序
 "$PY" - "$W/$A_REL" "$FREEFN" <<'PYSWAP'
@@ -167,6 +168,55 @@ PYSWAP
 commit_all
 run
 assert_rc "两个函数交换顺序" 0
+assert_out "  同一文件里又删又加的行被点名，提醒用 --color-moved 核对" "原样相同的行既被删除又被新增"
+assert_out "  点名文件" "A.swift  （"
+
+new_case move_stmt_other_fn   # 把一行语句搬进另一个函数：行的多重集合看不出来，但要被点名
+"$PY" - "$W/$A_REL" <<'PYSTMT'
+import sys
+p = sys.argv[1]
+s = open(p, encoding="utf-8").read()
+a = "        let y = x * 2\n        return y + count\n"
+assert a in s
+s = s.replace(a, "        return y + count\n", 1)
+b = '        let y = s + "!"\n        return y\n'
+assert b in s
+s = s.replace(b, '        let y = s + "!"\n        let y = x * 2\n        return y\n', 1)
+open(p, "w", encoding="utf-8").write(s)
+PYSTMT
+commit_all
+run
+assert_rc "把 let y = x * 2 搬进另一个函数（已知盲区：通过）" 0
+assert_out "  但原文件被点名要人工核对顺序" "原样相同的行既被删除又被新增"
+
+new_case move_brace_shift   # 闭合花括号移位：语句逃出 if（编译照样通过，语义变了）
+edit "$W/$A_REL" $'        let y = x * 2\n        return y + count' $'        let y = x * 2\n        if x > 0 {\n            count += 1\n            log(y)\n        }\n        return y + count'
+commit_all     # 这一提交是「前一版」，下面的提交才是被检查的
+edit "$W/$A_REL" $'            count += 1\n            log(y)\n        }\n' $'            count += 1\n        }\n            log(y)\n'
+commit_all
+run
+assert_rc "把 } 挪到 log(y) 之前，让它逃出 if（已知盲区：通过）" 0
+assert_out "  但被点名要人工核对" "原样相同的行既被删除又被新增"
+
+new_case import_with_code   # `import X; 别的代码` 不是纯 import 行，不能被当成 import 忽略
+edit "$W/$A_REL" $'import Cocoa\n' $'import Cocoa; sneakyCall()\n'
+commit_all
+run
+assert_rc "import 行后面夹带代码" 1
+assert_out "  点名夹带的代码" "sneakyCall()"
+
+new_case import_variants   # 各种 import 写法仍被忽略
+edit "$W/$A_REL" $'import Cocoa\n' $'import Cocoa // 说明\nimport struct Foundation.URL\n@testable import Something\npublic import Other\n@_exported import Another\n'
+commit_all
+run
+assert_rc "增加带种类词 / 行尾注释 / @testable / public 的 import" 0
+
+new_case access_only_no_notice   # 只改访问级别：行文字不同，不算「又删又加」
+edit "$W/$A_REL" '    private var count = 0' '    var count = 0'
+commit_all
+run
+assert_rc "只去掉 private" 0
+assert_no_out "  不触发「又删又加」提示" "既被删除又被新增"
 
 new_case access_attr    # 访问级别可以随便变，但新增 @objc 属性不是访问级别
 edit "$W/$A_REL" '    func first(' '    @objc fileprivate func first('
@@ -440,6 +490,10 @@ run
 assert_rc "搬迁时夹带一行说明注释" 1
 run --allow '^// 新加的说明$'
 assert_rc "  --allow 匹配注释本身即可放行" 0
+run --allow '// 新加的说明'
+assert_rc "  --allow 没写 ^ $ 也按整行匹配：整行就是它，照样放行" 0
+run --allow '新加的说明'
+assert_rc "  --allow 只匹配行里的一段文字（不是整行）不放行" 1
 
 # ==========================================================================================================
 echo "== 4. --worktree、--range 与范围 =="

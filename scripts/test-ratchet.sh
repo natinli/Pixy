@@ -165,7 +165,7 @@ PY
 run check
 assert_rc "新文件里有 90 行的函数" 1
 assert_out "  点名最长函数" "最长函数 90 行 > 严格阈值 80"
-assert_out "  fn_ge_50 变多" "fn_ge_50: 136 > 基线 135"
+assert_out "  fn_ge_50 变多" "fn_ge_50: 137 > 基线 136"
 
 new_case v_lock      # 新增 fileDB.lock()
 append_line "$SMALL" 'let _ = fileDB.lock()'
@@ -174,6 +174,24 @@ assert_rc "新增 fileDB.lock() 调用" 1
 assert_out "  fileDB_lock_unlock 变多" "fileDB_lock_unlock: 194 > 基线 193"
 assert_out "  lock_unlock 变多" "lock_unlock: 329 > 基线 328"
 assert_out "  指到文件" "+1  $SMALL"
+
+new_case v_fnrename  # 给 677 行的函数改个名字再让它长大 30 行（同时从文件别处删 30 行，文件总行数不超）
+"$PY" - "$W" <<'PY'
+import sys
+p = sys.argv[1] + "/FlowVision/Sources/ViewController.swift"
+lines = open(p, encoding="utf-8").read().split("\n")
+i = next(n for n, l in enumerate(lines) if "func startBackgroundTaskThread" in l)
+lines[i] = lines[i].replace("startBackgroundTaskThread", "startBackgroundTaskThread2")
+lines[i + 1:i + 1] = ["        let _ratchetPad%d = %d" % (k, k) for k in range(30)]
+while lines and lines[-1] == "":
+    lines.pop()
+del lines[-30:]
+open(p, "w", encoding="utf-8").write("\n".join(lines) + "\n")
+PY
+run check
+assert_rc "改名 + 变长 30 行（按函数名记的上限认不出来）" 1
+assert_out "  按 ≥100 行函数的总行数抓住" "≥100 行函数的总行数 1355 > 基线 1325"
+assert_out "  全局合计也变多" "fn_lines_ge_100: 10997 > 基线 10967"
 
 new_case v_fngrow    # ≥100 行的函数多一行
 "$PY" - "$W" <<'PY'
@@ -204,6 +222,20 @@ assert_out "  FAIL 禁用 import" "FAIL    forbidden_imports"
 assert_out "  点名文件与 import" "Packages/PixyCore/Sources/PixyCore/X.swift  import AppKit"
 run update --force --reason "测试"
 assert_rc "  update --force 也不能豁免绝对规则" 1
+
+new_case v_import_transitive   # 连带 import AppKit 的框架（WebKit）不在禁用表里，但不在 PixyCore 的允许清单里
+mkdir -p "$W/Packages/PixyCore/Sources/PixyCore"
+printf 'import WebKit\nimport Foundation\npublic func ratchetCoreWeb() -> Int { 1 }\npublic let ratchetCoreWebUse = ratchetCoreWeb()\n' > "$W/Packages/PixyCore/Sources/PixyCore/Y.swift"
+run check
+assert_rc "PixyCore 里 import WebKit（不在允许清单）" 1
+assert_out "  FAIL 禁用 import" "FAIL    forbidden_imports"
+assert_out "  点名文件与 import" "Packages/PixyCore/Sources/PixyCore/Y.swift  import WebKit"
+
+new_case v_import_ok    # 允许清单里的 import（Foundation / CoreGraphics / ImageIO / BTree）不报
+mkdir -p "$W/Packages/PixyCore/Sources/PixyCore"
+printf 'import Foundation\nimport CoreGraphics\nimport ImageIO\nimport BTree\npublic func ratchetCoreOk() -> Int { ratchetCoreOk2() }\npublic func ratchetCoreOk2() -> Int { 1 + ratchetCoreOk() }\n' > "$W/Packages/PixyCore/Sources/PixyCore/Z.swift"
+run check
+assert_rc "PixyCore 里只 import 允许清单里的模块" 0
 
 new_case v_layer     # 层间违规：Common 引用 AppRoot 的类型
 append_line "$SMALL" 'func ratchetLayerProbe(_ d: AppDelegate?) -> Int { return 1 }'
@@ -271,6 +303,75 @@ printf '<xml/>\n' > "$W/FlowVision/Sources/Views/Base.lproj/Same.xib"
 printf '<xml/>\n' > "$W/FlowVision/Sources/Views/de.lproj/Same.xib"
 run check
 assert_rc "不同 .lproj 里的同名文件不算重名" 0
+
+# ---- 对抗式复核补的：曾经能躲过度量的写法 -------------------------------------------------------------
+new_case v_opfn      # 运算符函数（static func <）也要算进函数长度（SortKey.< 139 行曾经漏数）
+"$PY" - "$W" "$SMALL" <<'PY'
+import sys
+body = "\nstruct RatchetOpProbe {\n    let v: Int\n    static func < (lhs: RatchetOpProbe, rhs: RatchetOpProbe) -> Bool {\n" + "".join("        let _x%d = %d\n" % (i, i) for i in range(110)) + "        return lhs.v < rhs.v\n    }\n}\nlet ratchetOpProbeUse = RatchetOpProbe(v: 1)\n"
+open(sys.argv[1] + "/" + sys.argv[2], "a").write(body)
+PY
+run check
+assert_rc "新增 112 行的运算符函数" 1
+assert_out "  fn_ge_100 变多（基线已含 SortKey.< 的 139 行）" "fn_ge_100: 53 > 基线 52"
+assert_out "  点名运算符函数" "<（L"
+run report
+assert_out "  基线里的 SortKey.< 被算进最长函数前 15 以外也要在 fn_ge_100 里" "fn_ge_100                       53"
+
+new_case v_interp    # 字符串插值里的代码是真代码，要被数到
+append_line "$SMALL" 'func ratchetInterpProbe() -> String { return "值：\(globalVar.scrollSensitivity) \(publicVar.isInLargeView ? "大图" : "globalVar")" }'
+run check
+assert_rc "globalVar / publicVar 只出现在字符串插值里" 1
+assert_out "  globalVar 变多（只数插值里的那一处，嵌套字符串里的不算）" "globalVar: 457 > 基线 456"
+assert_out "  publicVar 变多" "publicVar: 953 > 基线 952"
+
+new_case v_filedb_db   # 新增对 fileDB.db 的直接访问（P5 收口的目标是 0）
+append_line "$SMALL" 'let _ = fileDB.db.count'
+run check
+assert_rc "新增 fileDB.db 直接访问" 1
+assert_out "  fileDB_db 变多" "fileDB_db: 92 > 基线 91"
+
+new_case v_lockspace # 空白 / 换行 / 可选链也算 fileDB.lock()
+append_line "$SMALL" 'func ratchetLockProbe() {
+    fileDB.lock ()
+    fileDB
+        .unlock()
+    fileDB?.lock()
+}'
+run check
+assert_rc "fileDB.lock () / 换行的 .unlock() / fileDB?.lock()" 1
+assert_out "  fileDB_lock_unlock 多 3 处" "fileDB_lock_unlock: 196 > 基线 193"
+assert_out "  lock_unlock 多 3 处" "lock_unlock: 331 > 基线 328"
+
+new_case v_unmeasured  # 不在被度量的根里的 .swift
+mkdir -p "$W/FlowVision/Extras"
+printf 'import Foundation\nfunc ratchetExtraProbe() { print(globalVar) }\n' > "$W/FlowVision/Extras/Big.swift"
+run check
+assert_rc "FlowVision/Extras/ 里放 .swift（不在任何被度量的根里）" 1
+assert_out "  FAIL 未被度量的 .swift" "FAIL    unmeasured_swift_files"
+assert_out "  点名文件" "FlowVision/Extras/Big.swift"
+run update --force --reason "测试"
+assert_rc "  update --force 也不能豁免" 1
+
+new_case v_pkgmanifest # 包清单 Package.swift 不算
+mkdir -p "$W/Packages/PixyCore"
+printf '// swift-tools-version:5.9\nimport PackageDescription\nlet package = Package(name: "PixyCore")\n' > "$W/Packages/PixyCore/Package.swift"
+run check
+assert_rc "Packages/*/Package.swift 不算未被度量的源码" 0
+
+new_case v_conflict  # 基线里有合并冲突标记
+"$PY" - "$W/$BASELINE_REL" <<'PY'
+import sys
+p = sys.argv[1]
+lines = open(p, encoding="utf-8").read().split("\n")
+lines[5:5] = ["<<<<<<< HEAD", "=======", ">>>>>>> other"]
+open(p, "w", encoding="utf-8").write("\n".join(lines))
+PY
+run check
+assert_rc "基线里有冲突标记：check 退出码 2" 2
+assert_out "  说明是合并冲突并给出恢复办法" "合并冲突标记"
+run update
+assert_rc "基线里有冲突标记：update 退出码 2" 2
 
 # ==========================================================================================================
 echo "== 2. 允许的改动：不该误伤 =="

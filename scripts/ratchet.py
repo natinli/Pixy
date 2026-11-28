@@ -35,10 +35,10 @@
 判定方式（指标全表见 `report`）
   down  棘轮：只许不变或变小。基线按「文件」逐行记录，全局数字由 check 按文件聚合出来，
         所以并行修改不同文件的人不会在基线里互相冲突（合并冲突时取任一边再跑 update 即可）。
-  zero  必须为 0，没有基线、不可豁免：包路径里的禁用 import、同步根里的杂散文件与重名文件。
+  zero  必须为 0，没有基线、不可豁免：包路径里的禁用 import、同步根里的杂散文件与重名文件、不在被度量的根里的 .swift。
   info  只显示。
   逐文件：已有文件的行数不得超过 max(基线行数, 500)（即超过 500 行的文件不许再变长），
-          ≥100 行的函数个数不许增加，基线里每个 ≥100 行的函数不许变长。
+          ≥100 行的函数个数不许增加、≥100 行函数的总行数不许增加，基线里每个 ≥100 行的函数不许变长。
   新文件（不在基线里的生产代码文件）走严格阈值：≤500 行、最长函数 ≤80 行。
 
 生产代码 = FlowVision/Sources 与 Packages/*/Sources 下的 .swift；PixyTests、Packages/*/Tests 只作
@@ -89,6 +89,8 @@ SYNC_ROOTS = ("FlowVision/Sources/", "FlowVision/Resources/", "PixyTests/")
 SYNC_OK_EXT = (".swift", ".xib", ".storyboard", ".xcstrings")
 SYNC_OK_PATHS = ("FlowVision/Resources/icon.png",)
 IGNORED_NAMES = (".DS_Store",)
+# 不在 PROD_RE / TEST_RE 里的 .swift 文件完全不被度量：放在那里的代码躲得过所有指标，所以它们必须为 0（包清单除外）
+UNMEASURED_SWIFT_OK = re.compile(r"^Packages/[^/]+/Package\.swift$")
 WALK_SKIP_DIRS = (".git", ".build", "DerivedData", "build", "dist", ".swiftpm", "xcuserdata", "node_modules")
 
 
@@ -122,14 +124,25 @@ FORBIDDEN_IMPORTS = {
     ]),
 }
 
+# 各层只许 import 的模块（允许清单；没列的层不限制）。比上面的禁用表更稳：许多系统框架会连带 import AppKit
+# （WebKit / PDFKit / Quartz / MetalKit / MapKit / SceneKit……），禁用表列不全，允许清单列不全只会多报、不会漏报。
+# PixyCore 的初始清单 = 研究里 Core 候选代码实际需要的（Foundation / CoreGraphics / ImageIO + BTree）加上同属底层的 Dispatch / os 等；
+# 确需新增就改这里并在提交里说明（评审看得到）。
+ALLOWED_IMPORTS = {
+    "pkg:PixyCore": frozenset([
+        "Foundation", "CoreFoundation", "CoreGraphics", "ImageIO", "Dispatch", "os", "Darwin", "BTree",
+        "UniformTypeIdentifiers",
+    ]),
+}
+
 # 按文件度量、按全工程聚合判定的计数（只许不变或变小）
 COUNTERS = (
-    "globalVar", "publicVar", "service_locator", "fileDB_lock_unlock", "lock_unlock",
+    "globalVar", "publicVar", "service_locator", "fileDB_lock_unlock", "fileDB_db", "lock_unlock",
     "NSLock", "DispatchSemaphore", "NSCondition", "Thread_init", "dispatch_main", "dispatch_other",
     "userdefaults", "force_try", "force_cast", "print_calls", "todo", "commented_code",
     "commented_code_blocks", "layer_violations",
 )
-FILE_FIELDS = ("lines", "fn_max", "fn_ge_50", "fn_ge_100", "fn_ge_200") + COUNTERS
+FILE_FIELDS = ("lines", "fn_max", "fn_ge_50", "fn_ge_100", "fn_ge_200", "fn_lines_ge_100") + COUNTERS
 ALWAYS_WRITTEN = ("lines", "fn_max")   # 其余字段为 0 时不写进基线
 
 # 指标全表：(键, 判定方式)。'down' 棘轮；'zero' 必须为 0；'info' 仅显示
@@ -137,8 +150,9 @@ METRICS = (
     ("files", "info"), ("lines_total", "info"), ("functions", "info"),
     ("max_file_lines", "down"), ("files_ge_1000", "down"), ("files_ge_2000", "down"),
     ("fn_ge_50", "down"), ("fn_ge_100", "down"), ("fn_ge_200", "down"), ("fn_max_lines", "down"),
+    ("fn_lines_ge_100", "down"),
     ("globalVar", "down"), ("publicVar", "down"), ("service_locator", "down"),
-    ("fileDB_lock_unlock", "down"), ("lock_unlock", "down"),
+    ("fileDB_lock_unlock", "down"), ("fileDB_db", "down"), ("lock_unlock", "down"),
     ("NSLock", "down"), ("DispatchSemaphore", "down"), ("NSCondition", "down"), ("Thread_init", "down"),
     ("dispatch_main", "down"), ("dispatch_other", "down"), ("userdefaults", "down"),
     ("force_try", "down"), ("force_cast", "down"), ("print_calls", "down"), ("todo", "down"),
@@ -146,6 +160,7 @@ METRICS = (
     ("layer_violations", "down"), ("layer_violating_files", "down"),
     ("dead_toplevel_symbols", "down"),
     ("forbidden_imports", "zero"), ("stray_files_in_sync_roots", "zero"), ("duplicate_basenames", "zero"),
+    ("unmeasured_swift_files", "zero"),
 )
 
 HINTS = {
@@ -155,9 +170,10 @@ HINTS = {
     "newfile": "新文件必须 ≤500 行、最长函数 ≤80 行：拆小，或把逻辑放进已有的小文件。",
     "fn": "已有的 ≥100 行函数不许再变长，也不许新增 ≥100 行的函数：把新增逻辑抽成新函数。",
     "dead": "这些顶层符号在全工程（含测试）里只出现 1 次，是死代码候选：删掉它们。若确认是被 #selector / storyboard / 反射用到的误判，才用 update --force --reason 收进基线。",
-    "forbidden": "这一层禁用这些 import（编译器管不到系统框架）：把依赖留在 App 层，用协议注入。规则表在 scripts/ratchet.py 的 FORBIDDEN_IMPORTS。",
+    "forbidden": "这一层禁用这些 import，或它们不在这一层的允许清单里（编译器管不到系统框架）：把依赖留在 App 层，用协议注入。规则表在 scripts/ratchet.py 的 FORBIDDEN_IMPORTS / ALLOWED_IMPORTS。",
     "stray": "同步文件夹根里只能放源码与真正的资源（.swift .xib .storyboard .xcstrings、xcassets 内容、icon.png）：说明文档、草稿、备份放到根外；确需新资源类型就改 scripts/ratchet.py 顶部的 SYNC_OK_EXT。",
     "dup": "同一个构建目标里文件名不能重复（同名资源会被平铺进 bundle 而冲突）：改名。",
+    "unmeasured": "这些 .swift 不在 FlowVision/Sources、Packages/*/Sources、PixyTests、Packages/*/Tests 里，棘轮完全不度量它们（代码放在那里能躲过全部指标）：搬进上述目录；确属新的源码根就改 scripts/ratchet.py 顶部的 PROD_RE / TEST_RE 并同步 docs/dev/build.md。",
     "move": "搬迁许可只给纯搬迁：已有文件不许变长 / 指标不许变差，新文件 ≤1200 行，≥100 行的函数要有同名（含所属类型）的来源，不许产生新的层间依赖。夹带改动请拆成两个提交（先搬后改，改的那个按普通规则检查）。",
     "force": "确属必要时：python3 scripts/ratchet.py update --force --reason '原因'（会在基线里留下 waiver 记录，评审时看得到）。",
 }
@@ -182,6 +198,9 @@ def strip_swift(src):
             if src[k] != "\n":
                 com[k] = src[k]
 
+    keep = []      # 当前这个顶层字符串里「插值 \\( … )」的代码范围：字符串内容抹成空格之后要还原（插值里是真代码）
+    reblank = []   # 插值里嵌套的字符串范围：还原之后再抹掉
+
     def scan_string(i, hashes, multiline):
         """i 指向开引号之后；返回闭引号之后的下标。"""
         close = ('"""' if multiline else '"') + "#" * hashes
@@ -191,7 +210,9 @@ def strip_swift(src):
                 return i + len(close)
             if src.startswith(esc, i):
                 if i + len(esc) < n and src[i + len(esc)] == "(":
-                    i = scan_interp(i + len(esc) + 1)
+                    start = i + len(esc) + 1
+                    i = scan_interp(start)
+                    keep.append((start, i - 1))
                     continue
                 i += len(esc) + 1
                 continue
@@ -210,10 +231,12 @@ def strip_swift(src):
             elif c == ")":
                 depth -= 1
             elif c == '"':
+                a = i
                 if src.startswith('"""', i):
                     i = scan_string(i + 3, 0, True)
-                    continue
-                i = scan_string(i + 1, 0, False)
+                else:
+                    i = scan_string(i + 1, 0, False)
+                reblank.append((a, i))
                 continue
             i += 1
         return i
@@ -252,6 +275,13 @@ def strip_swift(src):
                 else:
                     j = scan_string(k + 1, hashes, False)
                 blank(i, j)
+                for a, b in keep:                 # 插值里的代码是真代码（`"\\(globalVar.x)"` 要算一次 globalVar）
+                    for m in range(a, b):
+                        code[m] = src[m]
+                for a, b in reblank:              # 插值里嵌套的字符串内容仍然抹掉
+                    blank(a, b)
+                del keep[:]
+                del reblank[:]
                 i = j
             else:
                 i += 1
@@ -263,7 +293,7 @@ def strip_swift(src):
 # ======================================================================================================
 # 单文件事实
 # ======================================================================================================
-FUNC_RE = re.compile(r"\bfunc\s+([^\s(<]+)|\b(init)\s*[?!]?\s*[(<]|\b(deinit)\s*\{")
+FUNC_RE = re.compile(r"\bfunc\s+(?:([^\s(<]+)|([/=\-+!*%<>&|^~?.]+))|\b(init)\s*[?!]?\s*[(<]|\b(deinit)\s*\{")
 DECL_AFTER_SIG = re.compile(r"\n\s*(func|var|let|init|subscript|static|class|struct|enum|private|public|internal|fileprivate|override|final|@|case|\})")
 TYPE_DECL_RE = re.compile(r"^[ \t]*(?:@\w+(?:\([^)]*\))?\s+)*(?:(?:public|internal|private|fileprivate|open|final|indirect)\s+)*(class|struct|enum|protocol|actor|typealias)\s+([A-Za-z_]\w*)", re.M)
 TOPFUNC_RE = re.compile(r"^(?:@\w+\s+)*(?:(?:public|internal|private|fileprivate)\s+)*func\s+([A-Za-z_]\w*)", re.M)
@@ -284,8 +314,9 @@ COUNT_PATTERNS = (
     ("globalVar", re.compile(r"\bglobalVar\b")),
     ("publicVar", re.compile(r"\bpublicVar\b")),
     ("service_locator", re.compile(r"\b(?:getMainViewController|getAnyViewController|getViewController)\s*\(")),
-    ("lock_unlock", re.compile(r"\.(?:lock|unlock)\(\)")),
-    ("fileDB_lock_unlock", re.compile(r"\bfileDB\.(?:lock|unlock)\(\)")),
+    ("lock_unlock", re.compile(r"\.\s*(?:lock|unlock)\s*\(\s*\)")),
+    ("fileDB_lock_unlock", re.compile(r"\bfileDB\s*[?!]?\s*\.\s*(?:lock|unlock)\s*\(\s*\)")),
+    ("fileDB_db", re.compile(r"\bfileDB\s*[?!]?\s*\.\s*db\b")),     # 直接摸 BTree：P5 收口后必须为 0（父任务 AC-S.5）
     ("NSLock", re.compile(r"\bNSLock\b")),
     ("DispatchSemaphore", re.compile(r"\bDispatchSemaphore\b")),
     ("NSCondition", re.compile(r"\bNSCondition\b")),
@@ -318,8 +349,8 @@ def find_functions(code):
         return lo + 1
 
     for m in FUNC_RE.finditer(code):
-        name = m.group(1) or m.group(2) or m.group(3)
-        if m.group(3):  # deinit {
+        name = m.group(1) or m.group(2) or m.group(3) or m.group(4)   # 名字 / 运算符（`<`、`==`……）/ init / deinit
+        if m.group(4):  # deinit {
             brace = m.end() - 1
         else:
             j = code.find("(", m.end() - 1) if code[m.end() - 1] != "(" else m.end() - 1
@@ -446,6 +477,8 @@ def analyze_file(rel, text):
     rec = {"lines": lines, "fn_max": max([f[3] for f in funcs] or [0])}
     for thr in (50, 100, 200):
         rec["fn_ge_%d" % thr] = sum(1 for f in funcs if f[3] >= thr)
+    # ≥100 行函数的总行数：给函数改个名字再让它长大，按「文件::函数名」记的逐函数上限就认不出来了，总行数认得出来
+    rec["fn_lines_ge_100"] = sum(f[3] for f in funcs if f[3] >= 100)
     for key, pattern in COUNT_PATTERNS:
         rec[key] = len(pattern.findall(code))
     rec["todo"] = len(TODO_RE.findall(com))
@@ -514,6 +547,7 @@ class Snapshot(object):
         self.dead = {}         # (kind, name) -> rel
         self.forbidden = []    # [(rel, import)]
         self.stray = []        # [路径]
+        self.unmeasured = []   # [路径]：不在任何被度量的根里的 .swift
         self.dups = []         # [(名字, [路径])]
         self.edges = defaultdict(list)   # (src层, dst层) -> [(rel, 类型名)]
         self.functions = 0
@@ -534,8 +568,9 @@ def measure(root):
     # 禁用 import
     for rel, info in snap.infos.items():
         bad = FORBIDDEN_IMPORTS.get(layer_of(rel), frozenset())
+        allowed = ALLOWED_IMPORTS.get(layer_of(rel))
         for imp in info["imports"]:
-            if imp in bad:
+            if imp in bad or (allowed is not None and imp not in allowed):
                 snap.forbidden.append((rel, imp))
     snap.forbidden.sort()
 
@@ -583,6 +618,11 @@ def measure(root):
             owner = info["owners"].get(start, "")
             snap.fn_owner[key] = "%s.%s" % (owner, name) if owner else name
 
+    # 不被度量的 .swift
+    snap.unmeasured = [f for f in snap.allfiles
+                       if f.endswith(".swift") and not PROD_RE.match(f) and not TEST_RE.match(f)
+                       and not UNMEASURED_SWIFT_OK.match(f)]
+
     # 同步根里的杂散文件 / 重名文件
     groups = defaultdict(list)
     for f in snap.allfiles:
@@ -611,7 +651,7 @@ def aggregate(recs, dead_count=0):
     g["max_file_lines"] = max(lines or [0])
     g["files_ge_1000"] = sum(1 for n in lines if n >= 1000)
     g["files_ge_2000"] = sum(1 for n in lines if n >= 2000)
-    for k in ("fn_ge_50", "fn_ge_100", "fn_ge_200") + COUNTERS:
+    for k in ("fn_ge_50", "fn_ge_100", "fn_ge_200", "fn_lines_ge_100") + COUNTERS:
         g[k] = sum(r.get(k, 0) for r in recs.values())
     g["fn_max_lines"] = max([r.get("fn_max", 0) for r in recs.values()] or [0])
     g["layer_violating_files"] = sum(1 for r in recs.values() if r.get("layer_violations", 0) > 0)
@@ -625,6 +665,7 @@ def current_metrics(snap):
     g["forbidden_imports"] = len(snap.forbidden)
     g["stray_files_in_sync_roots"] = len(snap.stray)
     g["duplicate_basenames"] = len(snap.dups)
+    g["unmeasured_swift_files"] = len(snap.unmeasured)
     return g
 
 
@@ -674,6 +715,11 @@ def parse_baseline(path):
     with open(path, encoding="utf-8") as fh:
         raw = fh.read().split("\n")
     first = raw[0] if raw else ""
+    for no, ln in enumerate(raw, 1):
+        if ln.startswith(("<<<<<<<", "=======", ">>>>>>>")):
+            raise ValueError("%s 第 %d 行是合并冲突标记：先解决冲突（`git checkout --ours scripts/ratchet-baseline.txt` 或 `--theirs` 取一边），"
+                             "再运行 `python3 scripts/ratchet.py check`；合并后的代码比所取基线差就说明两边的改动叠加后变差了，要改代码而不是 --force"
+                             % (path, no))
     if not first.startswith("# ratchet baseline %s " % BASELINE_VERSION):
         raise ValueError("%s: 不是 ratchet baseline %s（第一行：%r）" % (path, BASELINE_VERSION, first[:60]))
     for no, ln in enumerate(raw, 1):
@@ -836,6 +882,9 @@ def compare(snap, base, moves=False):
     if snap.stray:
         fs.append(Finding("FAIL", "stray_files_in_sync_roots", "stray_files_in_sync_roots: %d 个（必须为 0）" % len(snap.stray),
                           list(snap.stray), ("stray",)))
+    if snap.unmeasured:
+        fs.append(Finding("FAIL", "unmeasured_swift_files", "unmeasured_swift_files: %d 个（必须为 0）" % len(snap.unmeasured),
+                          list(snap.unmeasured), ("unmeasured",)))
     if snap.dups:
         fs.append(Finding("FAIL", "duplicate_basenames", "duplicate_basenames: %d 组（必须为 0）" % len(snap.dups),
                           ["%s  <-  %s" % (b, ", ".join(p)) for b, p in snap.dups], ("dup",)))
@@ -864,6 +913,10 @@ def compare(snap, base, moves=False):
             fs.append(Finding("BETTER", "file:" + rel, "%s 变短了：%d 行 < 基线 %d 行" % (rel, r["lines"], b["lines"])))
         if r["fn_ge_100"] > b.get("fn_ge_100", 0):
             fs.append(Finding("WORSE", "file:" + rel, "%s：≥100 行的函数 %d 个 > 基线 %d 个" % (rel, r["fn_ge_100"], b.get("fn_ge_100", 0)),
+                              ["最长：" + top_functions(info, 100)], ("fn", "force")))
+        elif r["fn_lines_ge_100"] > b.get("fn_lines_ge_100", 0):
+            fs.append(Finding("WORSE", "file:" + rel, "%s：≥100 行函数的总行数 %d > 基线 %d（改名 / 换个函数继续变长也算）" %
+                              (rel, r["fn_lines_ge_100"], b.get("fn_lines_ge_100", 0)),
                               ["最长：" + top_functions(info, 100)], ("fn", "force")))
 
     # 3. 逐函数（基线里的每个 ≥100 行函数不许变长；搬迁许可下见 compare_fns_moves）

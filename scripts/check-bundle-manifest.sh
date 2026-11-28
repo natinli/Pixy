@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Release bundle 清单：把 Pixy.app 的文件清单、资源哈希、Info.plist 键值固化成一份确定性的文本，
-# 再逐项比较两份清单，用来证明「结构改动（同步文件夹迁移、搬进包……）没有改产物」。
+# 再逐项比较两份清单，用来证明「结构改动（同步文件夹迁移、搬进包……）没有改产物的文件集合与资源」——注意：它看不见代码（Mach-O 内容不在清单里），
+# 「代码没变」要靠 check-move-only.py + 编译 + 测试 + 界面回归。
 #
 # 用法
 #   scripts/check-bundle-manifest.sh generate <Pixy.app>             把清单输出到 stdout
@@ -11,7 +12,7 @@
 # 标准流程（每次结构改动前后各一份，**清单不要提交进仓库**）
 #   1. 改动前：构建 Release（命令见 docs/dev/build.md），scripts/check-bundle-manifest.sh generate <产物路径> > /tmp/before.txt
 #   2. 做结构改动，重新构建 Release 到另一个 DerivedData 目录或覆盖原目录
-#   3. scripts/check-bundle-manifest.sh compare /tmp/before.txt <新产物路径>      一致才算「产物没变」
+#   3. scripts/check-bundle-manifest.sh compare /tmp/before.txt <新产物路径>      一致才算「文件集合与资源没变」（代码不在清单里）
 #
 # 清单里记什么（每行：相对路径 TAB 标记 TAB 字段……，按字节序排序；路径里的 TAB / 换行 / 反斜杠转义）
 #   D 目录；L 符号链接及其目标（不跟随，所以符号链接环不会卡住）；

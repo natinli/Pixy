@@ -99,6 +99,23 @@ assert_out "提示加 --force" "--force"
 run snapshot "$DOMAIN" "$TMP/A.plist" --force
 assert_rc "--force 覆盖已有快照" 0
 
+# ---- 1b 字典键顺序不算差异（对抗式复核补的）---------------------------------------------------------------
+echo "== 嵌套字典的键顺序 =="
+"$PY" - "$TMP/ord1.plist" "$TMP/ord2.plist" "$TMP/ord3.plist" <<'EOF'
+import plistlib, sys
+labels1 = [{"name": "红色", "colorIndex": 6}, {"name": "自定义"}]
+labels2 = [{"colorIndex": 6, "name": "红色"}, {"name": "自定义"}]
+labels3 = [{"colorIndex": 7, "name": "红色"}, {"name": "自定义"}]
+for path, labels in zip(sys.argv[1:4], (labels1, labels2, labels3)):
+    with open(path, "wb") as fh:
+        plistlib.dump({"customLabels": labels, "lastFolder": "file:///"}, fh, sort_keys=False)
+EOF
+run diff "$TMP/ord1.plist" "$TMP/ord2.plist"
+assert_rc "同内容、字典键顺序不同：零差异" 0
+run diff "$TMP/ord1.plist" "$TMP/ord3.plist"
+assert_rc "字典里的值真的不同：有差异" 1
+assert_out "点名 customLabels" "customLabels"
+
 # ---- 2 diff：一致 -----------------------------------------------------------------------------------------
 echo "== diff 一致 =="
 snap A2

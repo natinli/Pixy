@@ -13,7 +13,8 @@ ubuntu 都能跑），需要 git。
   check-move-only.py --worktree           检查工作树 + 暂存区相对 HEAD（--base REV 换基准）的全部改动，含未跟踪的新文件
   --paths P [P ...]                       只看这些目录 / 文件下的 .swift（默认 FlowVision/Sources 与 Packages/*/Sources；
                                           每一段可含 * ? [] 通配，可重复给）
-  --allow REGEX                           允许出现的额外差异行（可重复）；匹配归一化后的行或折叠空白后的原行；
+  --allow REGEX                           允许出现的额外差异行（可重复）；必须**整行**匹配（fullmatch：`extension Foo` 不会
+                                          放行 `extension Foo { evil() }`），对象是归一化后的行或折叠空白后的原行；
                                           能匹配空串或随便一行（"a"、"let x = 1"……）的正则（如 .*、.）会被拒绝
   --limit N / --all                       失败时每一侧最多列 N 条（默认 20）/ 全列
   --require-changes                       范围内没有任何 .swift 改动时也算不通过（棘轮的「搬迁许可」用它，
@@ -30,9 +31,13 @@ ubuntu 都能跑），需要 git。
 
 局限（请读）
   * 这是「行的多重集合」比较，不是语义等价证明：它证明没有新增 / 删除 / 修改的代码行，但看不见顺序——
-    同一文件里两行对调、把一行搬进另一个作用域（如挪到别的函数、别的 if 里）、把一个字符串里的缩进改掉，
-    都会通过。所以它只是门禁的一半：搬迁提交仍要用 `git diff --color-moved=dimmed-zebra` 看一眼被搬走的块是否
-    整块连续、落点是否合理，并且必须编译 + 跑测试。
+    同一文件里两行对调、把一行搬进另一个作用域（如挪到别的函数、别的 if 里）、闭合花括号移位（语句逃出 if）、
+    把多行字符串里的相对缩进改掉，都会通过。对前几类，输出里会单独点名「原样相同的行既被删又被新增」的文件
+    （纯搬迁里被搬走的文件只有删除、落点文件只有新增，不会出现这种文件）。所以它只是门禁的一半：搬迁提交仍要用
+    `git diff --color-moved=dimmed-zebra` 看一眼被搬走的块是否整块连续、落点是否合理，并且必须编译 + 跑测试。
+  * 访问级别 / import 的归一化：`private`→`public`、`class`→`open class`、`import AppKit`→`import SwiftUI` 都算同一行
+    （搬迁必然要放宽访问级别、增删 import，编译器会兜住缺失的 import；放宽后的重载解析 / 可继承性变化由编译 + 测试兜底，
+    `Packages/*/Sources` 里的禁用 import 由棘轮的 forbidden_imports 拦）。
   * `--allow` 是评审要看的口子：它放行的行在输出里单独列出（带文件与行号），评审时核对数量是否合理
     （例如 N 个 extension 包装对应 N 个 `}`）。
   * 只统计 .swift；二进制、符号链接、子模块类的 .swift 无法校验，按失败处理。
@@ -60,8 +65,10 @@ DECL_WORDS = frozenset([
     "typealias", "associatedtype", "actor", "operator", "macro",
 ])
 CHAIN_TOKEN = re.compile(r"\s*(@[A-Za-z_][\w.]*(?:\([^)]*\))?|[A-Za-z_]\w*)(\(set\))?")
+# 整行只有 import（可带 `import struct Foo.Bar` 的种类词和行尾注释）才忽略：`import Foo; evil()` 这种后面还跟着代码的不算
 IMPORT_RE = re.compile(
-    r"^(?:(?:@\w+(?:\([^)]*\))?|public|internal|private|fileprivate|package)\s+)*import\s+[A-Za-z_]")
+    r"^(?:(?:@\w+(?:\([^)]*\))?|public|internal|private|fileprivate|package)\s+)*import\s+"
+    r"(?:(?:typealias|struct|class|enum|protocol|let|var|func)\s+)?[A-Za-z_][\w.]*\s*(?://.*)?$")
 MARK_RE = re.compile(r"^//\s*MARK:")
 
 HDR_BARE = re.compile(r"^//\s*$")
@@ -426,6 +433,7 @@ class Side(object):
         self.where = collections.defaultdict(list)    # 键 -> [(路径, 行号, 折叠空白后的原行)]
         self.ignored = collections.Counter()          # blank / import / mark / header
         self.access_stripped = 0
+        self.per_file = collections.defaultdict(collections.Counter)   # 路径 -> {折叠空白后的原行: 个数}，找「同一文件里又删又加」
 
     def add(self, path, lineno, raw, hdr_end):
         if lineno <= hdr_end:
@@ -438,6 +446,7 @@ class Side(object):
         self.access_stripped += n
         self.count[key] += 1
         self.where[key].append((path, lineno, collapsed))
+        self.per_file[path][collapsed] += 1
 
 
 # ----------------------------------------------------------------------------------------------------
@@ -450,7 +459,7 @@ def compile_allow(patterns):
             r = re.compile(p)
         except re.error as e:
             raise UsageError("--allow 不是合法正则：%s（%s）" % (p, e))
-        hit = next((probe for probe in BROAD_PROBES if r.search(probe)), None)
+        hit = next((probe for probe in BROAD_PROBES if r.fullmatch(probe)), None)
         if hit is not None:
             raise UsageError("--allow 太宽，连 %r 都能匹配：%s（放行范围要写具体，如 '^extension Foo \\{$'）" % (hit, p))
         regs.append((p, r))
@@ -459,7 +468,7 @@ def compile_allow(patterns):
 
 def allowed_by(regs, key, collapsed):
     for p, r in regs:
-        if r.search(key) or r.search(collapsed):
+        if r.fullmatch(key) or r.fullmatch(collapsed):
             return p
     return None
 
@@ -521,6 +530,13 @@ def run(args):
 
     only_del, only_add, ok_del, ok_add = diff_sides(dside, aside, regs)
     matched = sum((dside.count & aside.count).values())
+    # 同一文件里「原样相同的行既被删又被加」：文件内重排 / 把一行挪进别的作用域 / 闭合花括号移位——多重集合比较对这些
+    # 一律放行，所以单独点名，请用 git diff --color-moved=dimmed-zebra 逐个看（只加 / 去掉访问级别的行文字不同，不算）
+    mixed = []
+    for path in sorted(set(dside.per_file) & set(aside.per_file)):
+        shared = sum((dside.per_file[path] & aside.per_file[path]).values())
+        if shared:
+            mixed.append((path, shared))
     vacuous = args.require_changes and not changes
     passed = not (only_del or only_add or problems or vacuous)
 
@@ -555,11 +571,18 @@ def run(args):
         for p, d in by_pat.items():
             print("    %s：删除侧 %d、新增侧 %d" % (p, d["删除侧"], d["新增侧"]))
         if ok_del:
-            print("  放行的删除侧行：")
+            print("  放行的删除侧行（同文本的行里最靠前的几处，行号仅示意）：")
             show(ok_del, limit)
         if ok_add:
-            print("  放行的新增侧行：")
+            print("  放行的新增侧行（同文本的行里最靠前的几处，行号仅示意）：")
             show(ok_add, limit)
+    if mixed:
+        print("\n注意：下列文件里有原样相同的行既被删除又被新增（%d 个文件）。多重集合比较看不见顺序，文件内重排、把语句挪进别的 "
+              "函数 / if、闭合花括号移位都会这样通过——请用 `git diff --color-moved=dimmed-zebra` 逐个核对：" % len(mixed))
+        for path, shared in mixed[:limit if limit is not None else len(mixed)]:
+            print("    %s  （%d 行）" % (path, shared))
+        if limit is not None and len(mixed) > limit:
+            print("    ……另有 %d 个文件（--all 看全部）" % (len(mixed) - limit))
     if problems:
         print("\n无法校验的文件：")
         for path, _, why, _ in problems:

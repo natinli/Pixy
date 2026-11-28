@@ -187,9 +187,18 @@ def show(value, limit=80):
     return text
 
 
+def canon(v):
+    # 嵌套字典（如 customLabels 里每项 {name, colorIndex}）按键排序后再比：同一内容、不同的键顺序不算差异
+    if isinstance(v, dict):
+        return "{" + ", ".join("%r: %s" % (k, canon(v[k])) for k in sorted(v, key=str)) + "}"
+    if isinstance(v, list):
+        return "[" + ", ".join(canon(x) for x in v) + "]"
+    return repr(v)
+
+
 def same(a, b):
     # repr 带类型信息：True / 1 / 1.0 / "1" 互不相等，这正是偏好读取语义里要区分的
-    return repr(a) == repr(b)
+    return canon(a) == canon(b)
 
 
 before, after = load(before_path), load(after_path)

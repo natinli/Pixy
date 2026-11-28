@@ -340,6 +340,121 @@ assert_rc "中文 key 与中文文件名失败（新 key）" 1
 assert_out "报中文 key" "中文键"
 assert_out "报中文文件名" "含 中文与 空格.swift:3"
 
+# ---- 4b 接收者的各种写法与「无法追踪的位置」兜底（对抗式复核补的：这些写法曾经悄悄漏过）------------------------
+echo "== 接收者变体 / 兜底 =="
+new_case
+probe <<'EOF'
+import Foundation
+let appDefaults = UserDefaults.standard
+final class Holder {
+    let defaults = UserDefaults.standard
+    static let shared = Holder()
+    func a() { self.defaults.set(1, forKey: "viaSelfAlias") }
+    func b() { Holder.shared.defaults.set(1, forKey: "viaChainAlias") }
+    func c() { UserDefaults(suiteName: "g")?.set(1, forKey: "viaOptionalSuite") }
+    func d() { UserDefaults.init(suiteName: "g")!.set(1, forKey: "viaInitSuite") }
+}
+EOF
+cat > "$CASE/FlowVision/Sources/ProbeOther.swift" <<'EOF'
+import Foundation
+func other() { appDefaults.set(1, forKey: "viaGlobalAliasInOtherFile") }
+EOF
+run --root "$CASE"
+assert_rc "self. / 成员链 / ?. / .init / 别处声明的别名都识别（新 key）" 1
+assert_out "识别 self.defaults.set" "NEW  viaSelfAlias"
+assert_out "识别 holder.defaults.set" "NEW  viaChainAlias"
+assert_out "识别 UserDefaults(suiteName:)?.set" "NEW  viaOptionalSuite"
+assert_out "识别 UserDefaults.init(suiteName:)!.set" "NEW  viaInitSuite"
+assert_out "别名在另一个文件里声明也识别" "NEW  viaGlobalAliasInOtherFile"
+assert_no_out "这些写法本身不触发「无法追踪」兜底" "无法追踪"
+
+new_case
+probe <<'EOF'
+import Foundation
+func viaParam(_ d: UserDefaults) { d.set(1, forKey: "viaParamReceiver") }
+EOF
+run --root "$CASE"
+assert_rc "UserDefaults 当形参类型：key 看不见，兜底报错" 1
+assert_out "点名无法追踪的位置" "无法追踪的位置"
+assert_out "点名文件:行" "FlowVision/Sources/Probe.swift:2"
+
+new_case
+probe <<'EOF'
+import Foundation
+final class Store {
+    private let defaults: UserDefaults
+    init(defaults: UserDefaults = .standard) { self.defaults = defaults }
+    func f() { defaults.set(1, forKey: "viaInjectedProperty") }
+}
+EOF
+run --root "$CASE"
+assert_rc "注入式的 defaults 属性（P6 的 SettingsStore 形态）：没登记前兜底报错" 1
+assert_out "点名无法追踪的位置" "无法追踪的位置"
+cp "$CPK" "$TMP/cpk-injected.py"
+replace_all "$TMP/cpk-injected.py" 'INJECTED_RECEIVERS = {}' 'INJECTED_RECEIVERS = {"FlowVision/Sources/Probe.swift": ("defaults",)}'
+OUT=$("$PY" "$TMP/cpk-injected.py" --root "$CASE" 2>&1); RC=$?
+assert_rc "在 INJECTED_RECEIVERS 里登记该文件与接收者后放行兜底" 1
+assert_out "登记后 key 仍被提取并与清单比较" "NEW  viaInjectedProperty"
+assert_no_out "登记后不再报无法追踪" "无法追踪"
+
+new_case
+probe <<'EOF'
+import Foundation
+func kvo(o: NSObject) {
+    UserDefaults.standard.addObserver(o, forKeyPath: "viaKVO", options: [], context: nil)
+    UserDefaults.standard.removePersistentDomain(forName: "x")
+}
+func typed() { let d: UserDefaults = .standard; d.set(1, forKey: "viaTypedAlias") }
+func passIt() { consume(UserDefaults.standard) }
+EOF
+run --root "$CASE"
+assert_rc "KVO / removePersistentDomain / 带类型标注的 .standard / 当实参传递：兜底报错" 1
+assert_out "点名 addObserver" "addObserver"
+assert_out "点名 removePersistentDomain" "removePersistentDomain"
+assert_out "点名带类型标注的别名" "UserDefaults = .standard"
+assert_out "点名当实参传递" "被当实参"
+
+new_case
+probe <<'EOF'
+import Foundation
+enum RogueKey: String { case foo = "viaRogueEnum" }
+func probe() { UserDefaults.standard.set(1, forKey: RogueKey.foo.rawValue) }
+EOF
+run --root "$CASE"
+assert_rc "SettingsKey 之外的枚举 .rawValue 做 key 不再被悄悄放过" 1
+assert_out "报无法解析" "枚举的 rawValue 做 key"
+
+new_case
+probe <<'EOF'
+import Foundation
+func probe(store: Store) {
+    let flag = UserDefaults.standard.bool(forKey: "lastFolder")
+    let name = UserDefaults(suiteName: "x")?.string(forKey: "lastFolder")
+    store.flag.set(1, forKey: "notAUserDefaultsKey")
+    _ = name
+}
+EOF
+run --root "$CASE"
+assert_rc "读出来的值（let flag = UserDefaults.standard.bool(…)）不被当成 UserDefaults 别名" 0
+
+new_case
+probe <<'EOF'
+import Foundation
+extension UserDefaults {
+    func peek(_ k: String) -> Any? { return object(forKey: k) }
+}
+func controls() {
+    let d: UserDefaults = UserDefaults.standard
+    var s: UserDefaults = UserDefaults(suiteName: "x")!
+    _ = d.object(forKey: "lastFolder")
+    _ = s.object(forKey: "lastFolder")
+    UserDefaults.standard.synchronize()
+    _ = UserDefaults.standard.persistentDomain(forName: "x")
+}
+EOF
+run --root "$CASE"
+assert_rc "能追踪的写法（带类型标注的别名、extension、synchronize、persistentDomain）不误报" 0
+
 # ---- 5 冻结清单自身的问题 ---------------------------------------------------------------------------------
 echo "== 冻结清单格式 =="
 new_case
