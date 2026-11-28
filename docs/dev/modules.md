@@ -4,7 +4,7 @@
 
 ## 根级（6 文件）
 
-### AppDelegate.swift（1281 行）
+### AppDelegate.swift（1308 行）
 应用生命周期入口。
 - `applicationWillFinishLaunching` — 菜单初始化、设置面板注册、globalVar 默认值
 - `createNewWindow(_:useCreateWindowShowDelay:isLaunchFromFile:urlsToSelect:)` — 创建 WindowController，携带跨窗口启动临时状态
@@ -14,7 +14,7 @@
 - `isCheckingForUpdates` / `validateMenuItem` — 「检查更新…」进行中的标志（主线程读写）；`validateMenuItem` 在**没有窗口时**也让这个菜单项可用（其余项此时一律置灰），检查进行中置灰
 - `showQuickSearch` — 编辑菜单「快速搜索（Q）」入口，转发 `ViewController.startQuickSearch()`；菜单项不注册无修饰键的 key equivalent（避免抢走文本框里的 q），`validateMenuItem` 在大图模式或搜索浮层打开时置灰
 
-### WindowController.swift（2052 行）
+### WindowController.swift（2062 行）
 单窗口壳。
 - `toolbar(_:itemForItemIdentifier:)` — 全部工具栏项构建，action 转发 ViewController
 - `getItemIdentifiers` — 地址区域前置固定间距，与导航按钮保持留白
@@ -22,7 +22,7 @@
 - `saveWindowState` / `windowWillClose` — frame、lastFolder 持久化 → `viewController.prepareForDeinit()`
 - `windowWillEnterFullScreen/DidEnter/DidExit` — 黑底、工具栏/光标隐藏联动
 
-### ViewController.swift（2479 行）
+### ViewController.swift（2551 行）
 核心中枢，文件内含三个类：
 - `CustomProfile: Codable` — 布局外观配置（layoutType、thumbSize、CellPadding 等派生属性）；UserDefaults key `"CustomStyle_v2_current"`
 - `PublicVar` — 每窗口状态：视图模式、过滤、folderStepStack 历史栈、isInLargeView、三个布局实例、`setFileExtensions()`；`scrollAnchor` 为缩放缩略图前捕获的浏览位置锚点（类型 `ScrollAnchor` 定义在 LayoutManagement.swift），`lastZoomAnchorFile`、`resizeScrollAnchor`（窗口 / 侧栏宽度变化时的锚点）（weak）为上一次缩放恢复到的锚点文件
@@ -91,7 +91,7 @@
 ### 其他
 | 文件 | 职责 |
 |---|---|
-| Common.swift（961） | Atomic 包装器、MyTimer 节流、showAlert 系列、VolumeManager（外置卷检测）、拼音转换、AppleScript 显示文件 |
+| Common.swift（978） | Atomic 包装器、MyTimer 节流、showAlert 系列、VolumeManager（外置卷检测）、拼音转换、AppleScript 显示文件 |
 | FFmpegKit.swift（192） | `FFmpegKitWrapper.shared` dlopen 懒加载 xcframework，未加载时静默降级 |
 | VideoProcess.swift（86） | NoHitAVPlayerView（不挡手势）、AB 循环音视频合成辅助 |
 | Log.swift（348） | 全局 log() + 日志查看窗口；**仅 Debug 构建**：环境变量 `PIXY_LOG_FILE` 非空时，`Logger.init` 清空（或新建）该文件、把 `logFileURL` 指向它并开启 `isFileLoggingEnabled`，之后每条日志追加一行（`时间戳 [级别] [函数] 内容`），供 `scripts/bench/run.sh` 解析 `Time taken to …` 计时行。不设置时行为不变（日志不写文件，`isFileLoggingEnabled` 默认 false，原有的 `Application Support/Pixy/Pixy.log` 路径逻辑原样保留）；这段代码在 `#if DEBUG` 里，Release 产物里没有这个字符串（`strings` 实测 0 处，Debug 的代码在 `PixyDbg.debug.dylib` 里恰 1 处） |
@@ -104,7 +104,7 @@
 
 ## ViewControllerExtension/（16 文件，全是 ViewController extension）
 
-### FileSystem.swift（1812 行）— 扫描与导航核心
+### FileSystem.swift（1844 行）— 扫描与导航核心
 - `treeTraversal(folderURL:round:initURL:direction:sameLevel:skip:dryRun:)` — 递归扫描：过滤隐藏/搜索/标签/评级 → 分离 subFolders/files → 写 DirModel；按 direction 前序/后序递归
 - `switchDirByDirection(direction:dest:...)` — 导航状态机：zero/left/right/up/down/forward；维护历史栈；`fileDB.ver+=1`；定位 → treeReLocate + switchFolder；内容区进入新目录后清除侧栏选中态，侧栏入口发起的导航保留选中。
 - `switchFolder(path:)` — 清任务池、快照渐隐动画、处理 Finder 打开定位、文件推入 readInfoTaskPool；推任务前 `bindScrollAnchorToLoad` 把缩放锚点绑定到本轮加载（换目录或又一轮加载则作废）
@@ -120,10 +120,10 @@
 ### 其他 extension
 | 文件 | 职责 / 关键接口 |
 |---|---|
-| LargeImage.swift（1052） | `openLargeImage`（双击入口，目录/替身/图片分派）、`changeLargeImage`（预载+异步可取消）、`preloadLargeImage`（前后 2~3 张） |
+| LargeImage.swift（1081） | `openLargeImage`（双击入口，目录/替身/图片分派）、`changeLargeImage`（预载+异步可取消）、`preloadLargeImage`（前后 2~3 张） |
 | FileOperation.swift（1767） | handleCopy/Paste/Move/Delete/Rename（批量面板）、`DeleteConfirmPolicy`（删除前是否弹确认的纯函数：设置「删除时不再询问」只免掉普通的移到废纸篓确认，Shift 永久删除、外置卷无废纸篓、无自动化权限三种情况照常询问）、mergeFolder 冲突状态机、handleFilePromiseDrop（Finder 拖入）、操作后同步 EnhancedIndex |
-| KeyShortcut.swift（996） | `KeyShortcutManager(event:)` 单函数全快捷键分发，含输入焦点判断；目录上下键通过可选行扫描跨越分组、分隔线及失效入口 |
-| EventHandler.swift（441） | 菜单动作实现层：历史导航、约 25 个 toggle、前往文件夹、操作日志 |
+| KeyShortcut.swift（983） | `KeyShortcutManager(event:)` 单函数全快捷键分发，含输入焦点判断；目录上下键通过可选行扫描跨越分组、分隔线及失效入口 |
+| EventHandler.swift（464） | 菜单动作实现层：历史导航、约 25 个 toggle、前往文件夹、操作日志 |
 | Search.swift | showSearchOverlay、performSearch（正则/拼音/全路径）、applyFilter（过滤条件由 treeTraversal 应用）、quickSearch 防抖：空输入时浮层提示「输入文件名 · Esc 退出」，前缀与包含两次匹配都失败时显示「无匹配」；`startQuickSearch` 为菜单入口，等同按 Q |
 | ArrowKeyLocate.swift（280） | `findClosestItem` 方向键导航：grid 列偏移 / waterfall 4×列数邻域 / justified 同行，选屏幕中心最近 |
 | Tagging.swift（262） | 标签/评级动作与过滤器（与/或、反向）；依赖 FinderTag.swift |
@@ -147,7 +147,7 @@
 ### 其他 Views
 | 文件 | 职责 / 关键接口 |
 |---|---|
-| CustomCollectionViewItem.swift（1616） | 缩略图单元格。`configureWithImage` **唯一渲染入口**（文件名/选中/标签/评级/角标/剪切变淡；同时经 `updateAccessibilityLabel` 把整个单元格作为一个「文件名, 类型」辅助功能元素（角色 cell，并清空子元素：NSImageView 上 `setAccessibilityElement(false)` 无效，缩略图、文件名文本框、视频角标必须由父视图用 `setAccessibilityChildren([])` 去掉；用 cell 而不是 group，因为 AXGroup 容器不出现在多数自动化工具的元素树里），标签取自路径而不是 `imageNameField`，所以关闭「显示缩略图文件名」也能读到；单元格的角色、元素属性与清空子元素都在 `viewDidLoad` 一次设好，复用不丢，标签随每次 `configureWithImage` 更新）；`playVideo/stopVideo` 内联播放；鼠标事件系列（`mouseDown` 的双击分支：设置「双击用默认应用打开」开启时，普通文件交给 `NSWorkspace.open`，文件夹和替身仍走 `openLargeImage`；⌘/⇧ 双击开新标签页的逻辑在它之前，不受影响） |
+| CustomCollectionViewItem.swift（1637） | 缩略图单元格。`configureWithImage` **唯一渲染入口**（文件名/选中/标签/评级/角标/剪切变淡；同时经 `updateAccessibilityLabel` 把整个单元格作为一个「文件名, 类型」辅助功能元素（角色 cell，并清空子元素：NSImageView 上 `setAccessibilityElement(false)` 无效，缩略图、文件名文本框、视频角标必须由父视图用 `setAccessibilityChildren([])` 去掉；用 cell 而不是 group，因为 AXGroup 容器不出现在多数自动化工具的元素树里），标签取自路径而不是 `imageNameField`，所以关闭「显示缩略图文件名」也能读到；单元格的角色、元素属性与清空子元素都在 `viewDidLoad` 一次设好，复用不丢，标签随每次 `configureWithImage` 更新）；`playVideo/stopVideo` 内联播放；鼠标事件系列（`mouseDown` 的双击分支：设置「双击用默认应用打开」开启时，普通文件交给 `NSWorkspace.open`，文件夹和替身仍走 `openLargeImage`；⌘/⇧ 双击开新标签页的逻辑在它之前，不受影响） |
 | CustomCollectionView.swift（503） | 右键菜单（打开方式/新建/粘贴/标签过滤）、目录统计浮层、焦点协调；辅助功能：`hidesChildrenFromAccessibility` 为 true 时重写的 `accessibilityChildren()` 返回空，由 `PublicVar.isInLargeView` 的 `didSet` 在进出大图时切换（含启动即进大图的 init 阶段），大图盖住网格期间 VoiceOver 摸不到盖在下面的缩略图；用重写而不是 `setAccessibilityChildren([])`，因为后者 `setAccessibilityChildren(nil)` 恢复不了默认子元素（实测退出大图后缩略图永远读不到），`setAccessibilityHidden` 对子树又不生效 |
 | CustomCollectionViewManager.swift（126） | DataSource/Delegate；`sizeForItemAt` 是布局类读 thumbSize 的 delegate 通道 |
 | LargeImageView.swift（2948） | 大图查看器：缩放/平移/镜像、视频播放控制+AB 循环、EXIF 浮层、OCR/二维码、边缘箭头；整个视图是一个「文件名, 类型」辅助功能元素（角色 group，图片与视频共用，标签挂在容器上因为视频播放时 `imageView` 是隐藏的；`accessibilityChildren()` 重写成「未隐藏的子视图去掉 imageView，再经 `NSAccessibility.unignoredChildren(from:)` 展开」；不能过滤 `super` 的结果——它返回的是已展开的元素，NSImageView 以 cell（NSImageCell）出现，`!== imageView` 匹配不到，这也是 `setAccessibilityElement(false)` 对 NSImageView 无效的原因：暴露出来的是 cell；不展开的话，控制条、提示浮层这类本身不是辅助功能元素的容器视图会原样出现在返回值里），标签跟着 `file` 的 `didSet` 更新（赋值点有 `changeLargeImage` 与 `switchFolder` 两处）；EXIF / 信息浮层 `ExifTextView` 是 `NSString.draw` 自绘的，`textItems` 的 `didSet` 在有内容时把它设成静态文本元素、值取 `AccessibilityLabels.infoOverlay`（无内容时不是元素；浮层隐藏时系统自会把它排除在外），界面上按「Show Info」后辅助功能树里多出这个静态文本、内容含「Filename: …」「Resolution: …」 |
@@ -180,6 +180,7 @@
 - `scripts/bench/run.sh [300|6000|20000 ...]`（图片生成器 `scripts/bench/gen-images.py`，回归测试 `scripts/test-bench-run.sh`）：本机性能基线，对 Debug 的 PixyDbg 测目录加载耗时（读 `PIXY_LOG_FILE` 里的计时行）与内存（`ps` RSS 采样 + `footprint`）；只作本机对比、不进 CI，不碰 `/Applications/Pixy.app`，只在 PixyDbg 的偏好域里临时改 `lastFolder` / `hasNormalExit` 并还原。测量定义与基线数字见 [performance-baseline.md](performance-baseline.md)，命令见 [build.md](build.md#性能基线本机)
 
 - `scripts/release-prepare.sh <版本>`（助手 `release-prepare-edit.py`，回归测试 `test-release-prepare.sh`）：发版前的本地准备，只改 pbxproj 里 FlowVision 目标的 4 行版本 / build 号（按 目标 → 配置列表 → 配置 定位，测试目标 PixyTests 的 `1.0` / `1` 不动）、CHANGELOG「未发布」标题与 checklist「## 记录」段顶部的骨架，再跑两个检查并打印手动步骤；不联网、不 commit、不 push、不打 tag。流程与拒绝条件见 [release.md](release.md#发布步骤)
+- `scripts/ratchet.py`（基线 `scripts/ratchet-baseline.txt`，回归测试 `scripts/test-ratchet.sh`）：结构棘轮，python3 标准库、不需要 Swift / Xcode、约 0.5 秒。子命令 `check`（与基线比较，变差退出 1）、`update`（只许变好地重写基线；`--force --reason` 留 waiver 记录）、`docs`（本文件与 architecture.md 里的「（N 行）」「（N 文件）」「共 N 个 Swift 文件」与实际对账，偏差为 0 才算文档同步）、`report`（只打印当前指标）。度量范围是 `FlowVision/Sources` 与 `Packages/*/Sources` 下的 `.swift`（`PixyTests` 只作死符号的引用语料）；指标、判定方式、新文件严格阈值、基线格式与局限见 [build.md](build.md#棘轮检查结构只许变好)；层序表与禁用 import 表是脚本顶部的常量（`PixyCore` 不许 `import AppKit` 等，对尚不存在的 `Packages/PixyCore/Sources` 已预先生效）。接进 `ci.yml`（ubuntu），不占 macOS 配额
 - 部署目标 **macOS 11.0**（xcodeproj 4 处配置一致）
 - SPM 依赖全部来自公开仓库，版本由 `FlowVision.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved` 锁定：SDWebImageWebPCoder、SDWebImage、libwebp-xcode、**BTree**、**Settings**。clone 后无需在仓库外准备任何本地包。
 - `ffmpegkit.xcframework` 嵌入 CopyFiles（CodeSignOnCopy），运行时 dlopen；由 `scripts/bootstrap-dependencies.sh` 下载并校验 SHA-256。

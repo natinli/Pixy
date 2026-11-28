@@ -140,7 +140,7 @@ CI 分成两个工作流，区别在于要不要占用 macOS runner：
 
 | 工作流 | runner | 触发 | 跑什么 |
 |---|---|---|---|
-| `.github/workflows/ci.yml`（CI checks） | `ubuntu-latest` | 每次 push / PR | `check-public-hygiene.sh`、`check-dependency-notices.sh`、`check-localization.py` |
+| `.github/workflows/ci.yml`（CI checks） | `ubuntu-latest` | 每次 push / PR | `check-public-hygiene.sh`、`check-dependency-notices.sh`、`check-localization.py`、`ratchet.py check`、`ratchet.py docs`、`test-ratchet.sh`（见[棘轮检查](#棘轮检查结构只许变好)） |
 | `.github/workflows/ci-build.yml`（CI build） | `macos-15` | push / PR，但 `paths-ignore` 掉 `docs/**`、`**.md`、`.trellis/**` | bootstrap 依赖 + `xcodebuild` Release 构建 + 上传产物 + Debug 配置下的 `xcodebuild test` |
 
 **为什么拆开**：macOS arm64 runner 配额紧张时，作业会排队约 15 分钟后直接以 `The job was not acquired by Runner of type hosted` 失败——这不是代码问题。而本仓库绝大多数提交是文档，没必要为此占用 macOS 配额。卫生检查反而**不能**跳过文档改动（敏感信息最常出现在文档与日志里），所以它单独放在 ubuntu 上，对任何改动都跑。
@@ -203,6 +203,41 @@ scripts/bench/run.sh 6000          # 只跑指定的档位（任意正整数，�
 - 已有 PixyDbg 在运行时脚本拒绝启动（`xcodebuild test` 的测试宿主也是 PixyDbg，别同时跑）；不碰 `/Applications/Pixy.app`；只临时改 PixyDbg 偏好域的 `lastFolder` / `hasNormalExit`，结束（含 Ctrl-C、失败）后还原，原来没有的键会删掉。
 - 可选环境变量：`PIXY_BENCH_APP`（被测可执行文件）、`PIXY_BENCH_DOMAIN`（偏好域）、`PIXY_BENCH_TIMEOUT` / `PIXY_BENCH_SETTLE` / `PIXY_BENCH_INTERVAL`（超时、观察窗口、采样间隔）、`PIXY_BENCH_TMPDIR`、`PIXY_BENCH_VERBOSE=1`（把每个 RSS 样本打到 stderr，看内存曲线）；完整说明见脚本开头注释。
 - 脚本逻辑的回归测试：`bash scripts/test-bench-run.sh`（用假应用代替真 PixyDbg，不碰真实偏好）。
+
+## 棘轮检查（结构只许变好）
+
+Pixy 是单一 app target，编译器管不到「文件多长、谁用了谁」。`scripts/ratchet.py` 把能数的东西数出来（文件 / 函数长度、`globalVar` / `publicVar` / 服务定位器引用数、手动 `lock()/unlock()`、线程原语、`UserDefaults.standard`、注释掉的代码、TODO、层间引用、死的顶层符号……），与提交进仓库的基线 `scripts/ratchet-baseline.txt` 比：**不变或变好通过，变差失败**。只用 python3 标准库，不需要 Swift / Xcode，全工程约 0.5 秒；macOS 自带的 Python 3.9 与 ubuntu 的 python3 都能跑。CI（`ci.yml`，ubuntu，不占 macOS 配额）每次 push / PR 都跑。
+
+```bash
+python3 scripts/ratchet.py check      # 与基线比较（CI 跑的就是它）
+python3 scripts/ratchet.py report     # 只看当前数字、最大文件 / 函数、层间引用、死符号候选，不判定
+python3 scripts/ratchet.py update     # 数字变好后锁定基线（只许变好，变差会拒绝）
+python3 scripts/ratchet.py docs       # modules.md / architecture.md 里的「（N 行）」「（N 文件）」「共 N 个 Swift 文件」与实际是否一致
+bash scripts/test-ratchet.sh          # 脚本自己的回归测试（在 /tmp 副本里制造违规，约 20 秒）
+```
+
+**输出怎么看**：`check` 先列 `FAIL`（绝对规则）、`WORSE`（比基线差）、`BETTER`（比基线好），每条后面缩进几行指出是哪个指标、哪个文件、基线值 → 当前值，最后一段「怎么办」按失败类型给出做法。退出码：0 通过；1 有变差；2 没有基线或基线读不了。有 `BETTER` 时通过，但会提示运行 `update` 把成果锁进基线（`check --strict-improve` 把未锁定的改善也当失败）。
+
+**判定规则**（`report` 的最后一列是每个指标的判定方式）：
+
+| 方式 | 指标 | 规则 |
+|---|---|---|
+| `down` 棘轮 | 最大文件行数、≥1000 / ≥2000 行文件数、≥50 / ≥100 / ≥200 行函数数、最长函数、`globalVar`、`publicVar`、服务定位器（`getMainViewController(` 等）、`fileDB.lock()/unlock()`、全部 `.lock()/.unlock()`、`NSLock` / `DispatchSemaphore` / `NSCondition` / `Thread(`、`DispatchQueue.main` / 其它队列、`UserDefaults.standard`、`try!` / `as!` / `print(`、TODO、注释掉的代码行与块、层间违规、死的顶层符号 | 全工程只许不变或变小 |
+| `zero` 必须为 0 | 包路径（`Packages/*/Sources`）里的禁用 import（`PixyCore` 不许 `import AppKit` 等，编译器管不到系统框架）、同步文件夹根里的杂散文件与重名文件 | 没有基线、`update --force` 也不能豁免 |
+| `info` 仅显示 | 文件数、总行数、函数数 | — |
+
+另有逐文件规则：**已有文件的行数不得超过 `max(基线行数, 500)`**（超过 500 行的文件不许再变长，≤500 行的文件最多长到 500 行）；每个文件的 ≥100 行函数个数不许增加，基线里每个 ≥100 行的函数不许变长。**新文件**（不在基线里的 `FlowVision/Sources/**/*.swift`）走严格阈值：≤500 行、最长函数 ≤80 行。阈值与层表、禁用 import 表都在 `scripts/ratchet.py` 顶部的常量里，改规则要在同一提交里说明理由。
+
+**什么时候跑 `update`**：改动后 `check` 通过且出现 `BETTER`（比如删掉了死代码、缩短了函数），就运行 `update` 并把基线一起提交，把成果锁住。`update` 只在没有任何变差时才写；有变差（包括新文件超过严格阈值）就拒绝并列出原因，基线一个字节都不动。确属必要（例如拆分巨型文件时新文件超过阈值）才用 `update --force --reason '原因'`：变差也写入，并在基线里追加 `waiver` 行（日期、指标、增量、原因），`check` 每次会提示豁免记录条数，评审时要看一眼。
+
+**基线文件**：`scripts/ratchet-baseline.txt`，一个事实一行、按路径排序、tab 分隔——`file` 行（每个生产文件：行数、最长函数、≥50 / 100 / 200 行函数数，以及非零的各项计数）、`fn` 行（每个 ≥100 行的函数）、`dead` 行（每个死符号候选）、`waiver` 行。**没有全局汇总行**：全局数字由 `check` 按文件聚合得出，所以并行修改不同文件的人不会在基线里撞同一行。真撞上（合并冲突）时取任一边，再跑一次 `update` 即可。
+
+**局限**（启发式指标的误判会进基线、不阻塞，只保证「不再变多」）：
+- 函数是「去注释 / 字符串 + 括号配对」解析的，不是 SwiftSyntax；闭包、计算属性、`subscript` 不算函数。
+- 层间依赖只看低层文件是否写出了「在更高层声明的、全工程唯一的类型名」（层序：`PixyCore` < `Common` < `Views` < `ViewControllerExtension` = `SettingsViews` < 根级），看不到推断出来的对象（所以另有 `globalVar` / `publicVar` / 服务定位器计数补），也不识别 `typealias` / 泛型实参。
+- 死符号 = 顶层声明名在全工程（含测试）里只出现 1 次，不处理 `#selector` / storyboard / 反射，只是候选；新增的候选会被点名，确认是误判才用 `update --force`。
+- 注释掉的代码是行级正则启发式，会有误报，只用来「不许增加」，不能和别的口径的数字对账。
+- 只统计 `FlowVision/Sources` 与 `Packages/*/Sources` 下的 `.swift`；`PixyTests`、`scripts/`、`docs/`、`.build/`、`dist/` 不统计（测试只作死符号的引用语料）。
 
 ## 常见构建问题
 

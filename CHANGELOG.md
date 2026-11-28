@@ -6,6 +6,12 @@
 
 ## [Fork] 未发布
 
+### 内部：结构棘轮 `scripts/ratchet.py`（只许变好、不许变坏的结构指标检查）
+
+Pixy 是单一 app target，编译器管不到「文件多长、谁用了谁」，巨型文件与全局状态只会越积越多。现在 `python3 scripts/ratchet.py check` 把能数的东西数出来，与提交进仓库的基线 `scripts/ratchet-baseline.txt` 比，**不变或变好通过，变差失败**：文件与函数长度（HEAD：最大文件 2948 行、≥1000 行文件 10 个、≥100 行函数 51 个）、`globalVar` 456 / `publicVar` 952 / 服务定位器 215 处引用、`fileDB.lock()/unlock()` 193 处、`UserDefaults.standard` 173 处、注释掉的代码 872 行、TODO 14、层间引用 34 处、死的顶层符号候选 23 个等；新文件走严格阈值（≤500 行、最长函数 ≤80 行）；`PixyCore` 等包路径里禁用 `import AppKit` 等系统框架（包目前不存在，规则已预先生效）。`update` 只许基线变好，确属必要才 `--force --reason`（在基线里留 waiver 记录）；`docs` 检查 `modules.md` / `architecture.md` 里的行数、文件数与实际的偏差（先把 9 处旧数字改正，现在为 0）。接进 `ci.yml`（ubuntu，不占 macOS 配额，全工程约 0.5 秒），自带回归测试 `scripts/test-ratchet.sh`（在 /tmp 临时副本里制造违规与改善、改错文档数字，109 条断言覆盖每一种的反应）。
+
+**用户可见行为不变，没有改任何应用代码。** 局限：这是行级 / 括号配对的启发式，不是 SwiftSyntax——层间依赖只看写出来的类型名、死符号只是候选（不识别 `#selector` / storyboard）、注释掉的代码有误报；误判进基线、不阻塞，只保证「不再变多」。基线按文件逐行记录、没有全局汇总行，并行改不同文件不会冲突；用法见 [docs/dev/build.md](docs/dev/build.md#棘轮检查结构只许变好)。
+
 ### 辅助功能：大图盖住网格时 VoiceOver 不再摸到下面的缩略图；大图里的 EXIF / 信息浮层现在能被读出
 
 0.0.7 给缩略图、侧栏、大图加了名称之后，还留着两个同类缺口，这次补上：
