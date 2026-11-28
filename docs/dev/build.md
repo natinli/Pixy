@@ -143,7 +143,7 @@ CI 分成两个工作流，区别在于要不要占用 macOS runner：
 
 | 工作流 | runner | 触发 | 跑什么 |
 |---|---|---|---|
-| `.github/workflows/ci.yml`（CI checks） | `ubuntu-latest` | 每次 push / PR | `check-public-hygiene.sh`、`check-dependency-notices.sh`、`check-localization.py`、`ratchet.py check`、`ratchet.py docs`、`test-ratchet.sh`（见[棘轮检查](#棘轮检查结构只许变好)）、`check-prefs-keys.py`、`test-check-prefs-keys.sh`（见[设置与偏好的前后对比](#设置与偏好的前后对比v9)）、`test-check-move-only.sh`、`test-check-bundle-manifest.sh`（见[搬迁校验](#搬迁校验move-only)与[Release bundle 清单](#release-bundle-清单)；`test-prefs-snapshot.sh` 要 macOS 的 `defaults`，不进 ubuntu） |
+| `.github/workflows/ci.yml`（CI checks） | `ubuntu-latest` | 每次 push / PR | `check-public-hygiene.sh`、`check-dependency-notices.sh`、`check-localization.py`、`ratchet.py check --strict-improve`、`ratchet.py check-baseline`（基线守卫，比较基准见[棘轮检查](#棘轮检查结构只许变好)）、`ratchet.py docs`、`test-ratchet.sh`（见[棘轮检查](#棘轮检查结构只许变好)；Checkout 取全部历史 `fetch-depth: 0`）、`check-prefs-keys.py`、`test-check-prefs-keys.sh`（见[设置与偏好的前后对比](#设置与偏好的前后对比v9)）、`test-check-move-only.sh`、`test-check-bundle-manifest.sh`（见[搬迁校验](#搬迁校验move-only)与[Release bundle 清单](#release-bundle-清单)；`test-prefs-snapshot.sh` 要 macOS 的 `defaults`，不进 ubuntu） |
 | `.github/workflows/ci-build.yml`（CI build） | `macos-15` | push / PR，但 `paths-ignore` 掉 `docs/**`、`**.md`、`.trellis/**` | bootstrap 依赖 + `xcodebuild` Release 构建 + 上传产物 + Debug 配置下的 `xcodebuild test` |
 
 **为什么拆开**：macOS arm64 runner 配额紧张时，作业会排队约 15 分钟后直接以 `The job was not acquired by Runner of type hosted` 失败——这不是代码问题。而本仓库绝大多数提交是文档，没必要为此占用 macOS 配额。卫生检查反而**不能**跳过文档改动（敏感信息最常出现在文档与日志里），所以它单独放在 ubuntu 上，对任何改动都跑。
@@ -212,30 +212,75 @@ scripts/bench/run.sh 6000          # 只跑指定的档位（任意正整数，�
 Pixy 是单一 app target，编译器管不到「文件多长、谁用了谁」。`scripts/ratchet.py` 把能数的东西数出来（文件 / 函数长度、`globalVar` / `publicVar` / 服务定位器引用数、手动 `lock()/unlock()`、线程原语、`UserDefaults.standard`、注释掉的代码、TODO、层间引用、死的顶层符号……），与提交进仓库的基线 `scripts/ratchet-baseline.txt` 比：**不变或变好通过，变差失败**。只用 python3 标准库，不需要 Swift / Xcode，全工程约 0.5 秒；macOS 自带的 Python 3.9 与 ubuntu 的 python3 都能跑。CI（`ci.yml`，ubuntu，不占 macOS 配额）每次 push / PR 都跑。
 
 ```bash
-python3 scripts/ratchet.py check      # 与基线比较（CI 跑的就是它）
+python3 scripts/ratchet.py check      # 与基线比较（CI 跑 check --strict-improve：改善必须同时 update 锁定，见下）
+python3 scripts/ratchet.py check-baseline --base origin/main   # 基线守卫：当前基线文件相对 origin/main 的基线不许变差（CI 也跑，见下「基线守卫」）
 python3 scripts/ratchet.py report     # 只看当前数字、最大文件 / 函数、层间引用、死符号候选，不判定
 python3 scripts/ratchet.py update     # 数字变好后锁定基线（只许变好，变差会拒绝）
 python3 scripts/ratchet.py docs       # modules.md / architecture.md 里的「（N 行）」「（N 文件）」「共 N 个 Swift 文件」与实际是否一致
 python3 scripts/ratchet.py check --allow-moves                     # 搬迁预检（不写基线），见下「搬迁提交」
 python3 scripts/ratchet.py update --allow-moves [--allow REGEX]...  # 纯搬迁提交更新基线，见下「搬迁提交」
-bash scripts/test-ratchet.sh          # 脚本自己的回归测试（在 /tmp 副本里制造违规 / 改善 / 搬迁，约 45 秒）
+bash scripts/test-ratchet.sh          # 脚本自己的回归测试（在 /tmp 副本里制造违规 / 改善 / 搬迁 / 手改基线 / 并行车道合并，约 80 秒）
 ```
 
-**输出怎么看**：`check` 先列 `FAIL`（绝对规则）、`WORSE`（比基线差）、`BETTER`（比基线好），每条后面缩进几行指出是哪个指标、哪个文件、基线值 → 当前值，最后一段「怎么办」按失败类型给出做法。退出码：0 通过；1 有变差；2 没有基线或基线读不了。有 `BETTER` 时通过，但会提示运行 `update` 把成果锁进基线（`check --strict-improve` 把未锁定的改善也当失败）。
+**输出怎么看**：`check` 先列 `FAIL`（绝对规则）、`WORSE`（比基线差）、`BETTER`（比基线好），每条后面缩进几行指出是哪个指标、哪个文件、基线值 → 当前值，最后一段「怎么办」按失败类型给出做法。退出码：0 通过；1 有变差；2 没有基线或基线读不了。有 `BETTER` 时通过，但会提示运行 `update` 把成果锁进基线；`check --strict-improve`（CI 用）把**必须锁定**的那些改善也当失败，范围见下「改善必须锁定」。
 
 **判定规则**（`report` 的最后一列是每个指标的判定方式）：
 
 | 方式 | 指标 | 规则 |
 |---|---|---|
-| `down` 棘轮 | 最大文件行数、≥1000 / ≥2000 行文件数、≥50 / ≥100 / ≥200 行函数数、≥100 行函数的总行数（给函数改个名字再让它长大，按「文件::函数名」记的逐函数上限认不出来，总行数认得出来）、最长函数、`globalVar`、`publicVar`、服务定位器（`getMainViewController(` 等）、`fileDB.lock()/unlock()`、`fileDB.db` 直接访问（91 处；P5 收口的目标是 0）、全部 `.lock()/.unlock()`、`NSLock` / `DispatchSemaphore` / `NSCondition` / `Thread(`、`DispatchQueue.main` / 其它队列、`UserDefaults.standard`、`try!` / `as!` / `print(`、TODO、注释掉的代码行与块、层间违规、死的顶层符号 | 全工程只许不变或变小 |
+| `down` 棘轮 | 最大文件行数、≥1000 / ≥2000 行文件数、≥50 / ≥100 / ≥200 行函数数、≥100 行函数的总行数（给函数改个名字再让它长大，按「文件::函数名」记的逐函数上限认不出来，总行数认得出来）、最长函数、`fn_cap_lines`（基线里全部 ≥100 行函数的行数上限之和——为基线守卫补的派生指标：逐函数行数上限只存在于基线的 `fn` 行里，手改它不会改变任何计数，只有这个合计看得见；规则允许的任何改动含搬迁都不会让它变大）、`globalVar`、`publicVar`、服务定位器（`getMainViewController(` 等）、`fileDB.lock()/unlock()`、`fileDB.db` 直接访问（91 处；P5 收口的目标是 0）、全部 `.lock()/.unlock()`、`NSLock` / `DispatchSemaphore` / `NSCondition` / `Thread(`、`DispatchQueue.main` / 其它队列、`UserDefaults.standard`、`try!` / `as!` / `print(`、TODO、注释掉的代码行与块、层间违规、死的顶层符号 | 全工程只许不变或变小 |
 | `zero` 必须为 0 | 包路径（`Packages/*/Sources`）里的禁用 import（`PixyCore` 不许 `import AppKit` 等，编译器管不到系统框架；另有**允许清单**：`PixyCore` 只许 import Foundation / CoreFoundation / CoreGraphics / ImageIO / Dispatch / os / Darwin / BTree / UniformTypeIdentifiers，因为 WebKit、PDFKit、Quartz、MetalKit……会连带 import AppKit，禁用表列不全；清单在 `scripts/ratchet.py` 的 `ALLOWED_IMPORTS`，确需新增要在提交里说明）、同步文件夹根里的杂散文件与重名文件、**不在被度量的根里的 `.swift`**（`unmeasured_swift_files`：放在 `FlowVision/Sources`、`Packages/*/Sources`、`PixyTests`、`Packages/*/Tests` 之外的 Swift 代码躲得过全部指标，所以必须为 0；`Packages/*/Package.swift` 除外） | 没有基线、`update --force` 也不能豁免 |
 | `info` 仅显示 | 文件数、总行数、函数数 | — |
 
 另有逐文件规则：**已有文件的行数不得超过 `max(基线行数, 500)`**（超过 500 行的文件不许再变长，≤500 行的文件最多长到 500 行）；每个文件的 ≥100 行函数个数不许增加，基线里每个 ≥100 行的函数不许变长。**新文件**（不在基线里的 `FlowVision/Sources/**/*.swift`）走严格阈值：≤500 行、最长函数 ≤80 行。阈值与层表、禁用 import 表都在 `scripts/ratchet.py` 顶部的常量里，改规则要在同一提交里说明理由。
 
-**什么时候跑 `update`**：改动后 `check` 通过且出现 `BETTER`（比如删掉了死代码、缩短了函数），就运行 `update` 并把基线一起提交，把成果锁住。`update` 只在没有任何变差时才写；有变差（包括新文件超过严格阈值）就拒绝并列出原因，基线一个字节都不动。确属必要（例如拆分巨型文件时新文件超过阈值）才用 `update --force --reason '原因'`：变差也写入，并在基线里追加 `waiver` 行（日期、指标、增量、原因），`check` 每次会提示豁免记录条数，评审时要看一眼。
+**什么时候跑 `update`**：改动后 `check` 通过且出现 `BETTER`（比如删掉了死代码、缩短了函数），就运行 `update` 并把基线一起提交，把成果锁住（CI 的 `--strict-improve` 对下面「改善必须锁定」里列的那些改善是强制的）。`update` 只在没有任何变差时才写；有变差（包括新文件超过严格阈值）就拒绝并列出原因，基线一个字节都不动。确属必要（例如拆分巨型文件时新文件超过阈值）才用 `update --force --reason '原因'`：变差也写入，并在基线里追加 `waiver` 行（日期、指标、增量、原因），`check` 每次会提示豁免记录条数，评审时要看一眼。
 
 **基线文件**：`scripts/ratchet-baseline.txt`，一个事实一行、按路径排序、tab 分隔——`file` 行（每个生产文件：行数、最长函数、≥50 / 100 / 200 行函数数，以及非零的各项计数）、`fn` 行（每个 ≥100 行的函数：`路径::函数名`、行数、限定名「所属类型.函数名」，限定名供搬迁许可跨文件认领）、`edge` 行（层间违规的去重三元组：源层、目标层、类型名，供搬迁许可判定）、`dead` 行（每个死符号候选）、`waiver` 行。**没有全局汇总行**：全局数字由 `check` 按文件聚合得出，所以并行修改不同文件的人不会在基线里撞同一行。真撞上（合并冲突）时：`git checkout --ours scripts/ratchet-baseline.txt`（或 `--theirs`）取一边，再跑 `check`；通过就跑 `update` 锁定，不通过说明两边的改动叠加后变差了——改代码，不要 `--force`（基线里残留冲突标记时 `check` / `update` 会退出 2 并给出这条提示）。
+
+### 改善必须锁定（`check --strict-improve`）
+
+默认的 `check` 对改善只提示去 `update`；没写进基线的改善，之后会被别处新增的同类债务「花掉」（基线上限还停在老值）。CI 跑 `check --strict-improve`：下面这些改善**没写进基线就失败**，提示运行 `update` 并提交基线。
+
+| 强制锁定 | 不强制（随正常编辑上下波动） |
+|---|---|
+| 全部计数类指标（`globalVar` / `publicVar` / 服务定位器 / 手动加锁 / 线程原语 / `UserDefaults.standard` / `try!` `as!` `print(` / TODO / 注释掉的代码 / 层间违规）、`fn_ge_50` / `fn_ge_100` / `fn_ge_200`、`files_ge_1000` / `files_ge_2000`、`layer_violating_files`、死符号、不再是 ≥100 行的函数、**缩短 ≥ 20 行**（`LOCK_SLACK_LINES`）的文件 / 函数 | 缩短不到 20 行的文件 / 函数；`max_file_lines`、`fn_max_lines`、`fn_lines_ge_100`、`fn_cap_lines` 这几个长度类合计（每次小编辑都会让它们动一点，强制了就变成每次改动都得 `update`） |
+
+代价：每个文件 / 函数最多藏着不到 20 行的未锁定改善。强制之后还有一个副作用：计数类指标的**基线合计必然等于实测**——基线里多出来的虚高行（手加的不存在的文件行、调大的数字）会被当成「未锁定的改善」而失败。
+
+**并行开发不冲突**：基线仍然是逐文件一行、全局数字在 `check` 时求和，不存汇总行；两条互不重叠的车道各改各的文件、各自 `update`，改的是基线里不同的行，合并没有冲突（`test-ratchet.sh` 有这个场景）。唯一例外是相邻的两行被两边同时改（git 把相邻改动当冲突，比如两条车道各删了排在一起的 `dead` 行）：照「基线文件」一节的办法取一边再 `update`。
+
+### 基线守卫（`check-baseline`）
+
+`check` 拿**同一个提交里**的基线来比，所以遇到失败的 `check`，直接手改 `scripts/ratchet-baseline.txt` 的数字就能让它通过；`update` 会拒绝变差，但手改不经过 `update`。`check-baseline` 补上这个缺口：比较「比较基准 REF 时刻的基线文件」（`git show REF:scripts/ratchet-baseline.txt`）与「当前工作树的基线文件」，**当前基线相对 REF 不许变差**。
+
+```bash
+python3 scripts/ratchet.py check-baseline --base origin/main          # 本地预检（推送 / 开 PR 前）
+python3 scripts/ratchet.py check-baseline --base HEAD~1               # 只看最近一个提交有没有放松基线
+python3 scripts/ratchet.py check-baseline --base REF --fail-on-new-waiver   # 连新增 waiver 也不放行（想严格评审时）
+```
+
+判定规则（用**全局合计**，不看逐文件行——搬迁 / 拆分提交通过 `update --allow-moves` 会让逐文件行合法地增减、新增文件行）：
+
+- 每个计数类指标、`files_ge_*`、`fn_ge_*`、`fn_lines_ge_100`、`fn_cap_lines` 的合计，`max_file_lines` / `fn_max_lines` 的最大值，都不许比 REF 大。输出点名「指标：REF 值 -> 当前值（+增量）」和基线里变大的文件行 / 函数行（含 REF 里没有的新文件行）。
+- 逐文件行数上限（`file` 行的 `lines=`）只存在于基线里，手改它不会改变任何计数：**两边都有的文件**超过 500 行的部分之和（`lines_over_free`）不许变大（规则允许的任何改动含搬迁都不会让已有文件变长，所以它只许变小）；**新文件行**不许超过搬迁许可的新文件上限 1200 行。不对全部文件求和，是因为搬迁产生的新文件可以把几处搬来的块并在一起，超出 500 行的部分合法地变多。
+- 死符号、层间依赖三元组（`edge` 行）不许出现 REF 里没有的新成员。`layer_violations` / `layer_violating_files` 按文件计数，搬迁会合法地变多（每个新 `extension ViewController` 文件 +1），所以只比两边都有的文件。
+- 当前代码里的绝对规则（禁用 import、同步根杂散文件、重名文件、未被度量的 `.swift`）必须为 0。
+- **新增的 `waiver` 行**（`update --force --reason` 留下的）会点名打印——日期、指标、增量、理由——默认**不失败**，但醒目警告（GitHub Actions 里还输出 `::warning::` 注释），留给人工评审；它对应的指标变差视为已豁免，**豁免只覆盖它写明的数值**（waiver 写 `globalVar: 457 > 基线 456`，之后基线又被改成 462 就不在范围内）。`--fail-on-new-waiver` 让新增 waiver 也失败。删除 `waiver` 行是改善。
+- 基线文件被删除失败；REF 取不到的处理见下。
+
+**CI 里怎么跑**：`ci.yml` 的 Checkout 用 `fetch-depth: 0`（PR 的 `base.sha`、push 的 `event.before` 可能在浅克隆边界之外；`fetch-depth: 2` 只够单提交的 push 与 PR 的合并提交），先用一步选比较基准——`pull_request` 取 `github.event.pull_request.base.sha`，`push` 取 `github.event.before`；`before` 是全 0（分支第一次推送）、或强推之后那个提交已不在仓库里，就退化为 `HEAD~1`，只有一个提交就跳过并打印原因——再跑 `check-baseline --base "$RATCHET_BASE"`。**CI 里 `check --strict-improve` 与 `check-baseline` 两个都跑**：前者保证基线与实测一致（没有虚高的上限），后者保证这份基线相对 REF 没变松，缺一不可。
+
+**REF 取不到**：全 0 的 SHA、仓库里不存在的 REF、REF 里还没有基线文件（第一个带棘轮的提交）都视为通过并打印 `SKIPPED` 与原因；浅克隆里取不到则报错退出 2，并说明 CI 里怎么取（`fetch-depth: 0`；本地 `git fetch --unshallow`）。退出码：0 通过，1 变差，2 无法判定。
+
+**不要手改基线文件**：改善用 `update`，确属必要的变差用 `update --force --reason`（留 `waiver` 行）。基线冲突时取一边再跑 `update`，不要手工拼数字。
+
+**已知漏洞**（评审要盯的地方）：
+- 全局合计口径只看每个指标自己有没有变大。在代码里把债务**真实地**搬到度量看不见的写法（别名 `let gv = globalVar`、超长闭包 / 计算属性不算函数、`os_unfair_lock` 等没有计数的同步原语）会让指标「真的」变好，这是度量盲区，不是基线守卫的问题（见下面「局限」）。
+- 新文件行没法和「搬迁」区分：新文件可以带着层间引用进来而不被拦（只要三元组集合没有变大），也可以有 500–1200 行（不受 500 行的严格阈值约束），手写一个新文件行 + 改名绕过「已有文件不许变长」也只受这两条约束；新的层间依赖三元组、超过 1200 行的新文件行、计数 / 函数个数的合计变大才会被拦。
+- 没有「谁写的基线」的凭据：手写一条格式正确的 `waiver` 行和 `update --force` 的结果一样。所以放行靠评审——新增 waiver 在 CI 里被点名，想强制就加 `--fail-on-new-waiver`；基线文件的 diff 评审要看「数字只许变小、`waiver` 行的增减」。
+- 拼错的 `--base`（仓库里不存在的 REF）按「REF 取不到」处理：打印 `SKIPPED` 并通过，本地预检时要看输出里有没有 `SKIPPED`。
+- 比较基准由 CI 选：强推到 `main`（`before` 不在历史里）退化为只比 `HEAD~1`，一次强推里前面的提交放松了基线就看不见；改 `ci.yml` 删掉这一步也能绕过——所以 `main` 要有分支保护并评审 `ci.yml` 的改动。
 
 ### 搬迁提交（拆巨型文件、把代码搬进包）
 
@@ -262,8 +307,8 @@ python3 scripts/ratchet.py check                                                
 **局限**（启发式指标的误判会进基线、不阻塞，只保证「不再变多」）：
 - 函数是「去注释 / 字符串 + 括号配对」解析的，不是 SwiftSyntax（对照 `swiftc -frontend -dump-parse` 的结果：只差运算符函数，已补上；`static func <` 这类运算符函数也算函数——`SortKey.<` 的 139 行曾经漏数）；闭包、计算属性、`subscript` 不算函数，所以「写成一个超长闭包 / 计算属性」躲得过函数长度指标，只受文件行数上限约束。
 - `globalVar` / `publicVar` / `UserDefaults.standard` 等是按「名字出现次数」数的：`let gv = globalVar` 之后用 `gv.x` 不再计数（别名只算一次）；`fileDB.lock()` 的写法容忍空白 / 换行 / `?.`；`os_unfair_lock`、`OperationQueue`、`DispatchGroup` 这类别的同步原语没有计数。别名与新同步原语靠评审与 P5 的 `lock/unlock` 收口（编译器证明）兜底。
-- **基线是自证的**：CI 的 `check` 拿提交里的基线来比，同一个提交里把基线改松（手改 `scripts/ratchet-baseline.txt` 的数字）CI 不会发现；正规的豁免是 `update --force --reason`（留 `waiver` 行）。评审看基线文件的 diff 时要盯：数字只许变小、`waiver` 行的增减。
-- 改善不锁进基线也能通过（只提示去 `update`），之后别处新增的同类债务可以「花掉」那份未锁定的改善；想堵上就用 `check --strict-improve`（CI 目前没开）。
+- **基线是自证的，由 `check-baseline` 兜底**：`check` 拿同一个提交里的基线来比，手改基线的数字它发现不了；CI 另跑 `check-baseline --base <比较基准>`，比较基准里的基线才是尺（见上「基线守卫」，含它的已知漏洞）。正规的豁免是 `update --force --reason`（留 `waiver` 行）。评审看基线文件的 diff 时要盯：数字只许变小、`waiver` 行的增减。
+- 改善不锁进基线也能通过 `check`（只提示去 `update`）；CI 用 `check --strict-improve` 把计数类等指标的改善强制锁定，没有强制的是随编辑波动的长度类（缩短不到 20 行、`max_file_lines` 等），那部分未锁定的改善仍可能被之后的增长花掉，但每个文件 / 函数最多藏 19 行。
 - 层间依赖只看低层文件是否写出了「在更高层声明的、全工程唯一的类型名」（层序：`PixyCore` < `Common` < `Views` < `ViewControllerExtension` = `SettingsViews` < 根级），看不到推断出来的对象（所以另有 `globalVar` / `publicVar` / 服务定位器计数补），也不识别 `typealias` / 泛型实参。
 - 死符号 = 顶层声明名在全工程（含测试）里只出现 1 次，不处理 `#selector` / storyboard / 反射，只是候选；新增的候选会被点名，确认是误判才用 `update --force`。
 - 注释掉的代码是行级正则启发式，会有误报，只用来「不许增加」，不能和别的口径的数字对账。
