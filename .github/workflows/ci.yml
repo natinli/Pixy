@@ -35,3 +35,15 @@ jobs:
 
       - name: Check localization keys
         run: python3 scripts/check-localization.py
+
+      # 结构棘轮：文件 / 函数长度、全局状态与手动加锁引用数等只许变好；不需要 Swift 工具链，约 0.5 秒。
+      # 数字变差时本步失败并点名指标与文件；变好了本地跑 `python3 scripts/ratchet.py update` 锁定基线。
+      - name: Check structure ratchet (must not get worse)
+        run: python3 scripts/ratchet.py check
+
+      - name: Check docs drift (modules.md / architecture.md)
+        run: python3 scripts/ratchet.py docs
+
+      # 棘轮脚本自己的回归测试：在临时副本里制造违规，断言每一种都会失败；只依赖 bash + python3。
+      - name: Test the ratchet script
+        run: bash scripts/test-ratchet.sh

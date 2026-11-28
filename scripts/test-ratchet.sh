@@ -1,0 +1,461 @@
+#!/usr/bin/env bash
+# scripts/ratchet.py 的回归测试：在 /tmp 的工作区副本里制造违规 / 改善，断言 check / update / docs 的反应。
+#
+# 只依赖 bash、python3 和基本的 coreutils（有 git 时用它列文件，没有就遍历目录），不需要 Xcode，可以放进 ubuntu 的 CI，也是本机命令。
+# 副本 = 当前工作区里「已跟踪 + 未跟踪但未被忽略」的文件（包含还没提交的改动），所以脚本、基线、文档都是你眼前这份；
+# 每个场景从同一份基础副本复制出一份全新目录，互不影响。真实仓库只被读取：开始前后各取一次指纹
+#（git status、基线 / 脚本 / 两份文档的哈希），不一致就失败。
+#
+# 兼容 bash 3.2：没有关联数组 / mapfile / ${var,,}；变量名后紧跟中文或全角字符时一律写成 ${var}。
+# 判定输出用 case 通配而不是 grep 管道，避免 pipefail 下提前关闭管道的误判。
+#
+# 用法：scripts/test-ratchet.sh        有失败时退出码为 1。
+#       PYTHON=/usr/bin/python3 scripts/test-ratchet.sh    换一个 Python 解释器（默认 python3）
+set -uo pipefail
+
+SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
+REPO=$(cd "$SCRIPT_DIR/.." && pwd -P)
+PY=${PYTHON:-python3}
+BASELINE_REL=scripts/ratchet-baseline.txt
+
+command -v "$PY" >/dev/null 2>&1 || { echo "需要 python3（或用 PYTHON=... 指定）" >&2; exit 1; }
+[ -f "$REPO/scripts/ratchet.py" ] || { echo "找不到 scripts/ratchet.py" >&2; exit 1; }
+[ -f "$REPO/$BASELINE_REL" ] || { echo "找不到基线 ${BASELINE_REL}（先运行 python3 scripts/ratchet.py update）" >&2; exit 1; }
+
+TMP=$(mktemp -d /tmp/ratchet-test.XXXXXX)
+trap 'rm -rf "$TMP"' EXIT
+
+TAB=$(printf '\t')
+PASS=0
+FAIL=0
+ok()  { PASS=$((PASS + 1)); printf '  ok   %s\n' "$1"; }
+bad() { FAIL=$((FAIL + 1)); printf '  FAIL %s\n' "$1"; }
+
+# ---- 真实仓库指纹 -------------------------------------------------------------------------------------
+sha_of() { "$PY" -c 'import hashlib,sys; print(hashlib.sha1(open(sys.argv[1],"rb").read()).hexdigest())' "$1"; }
+fingerprint() {
+    (cd "$REPO" && git status --porcelain 2>/dev/null)
+    printf '%s\n' "$(sha_of "$REPO/$BASELINE_REL")" "$(sha_of "$REPO/scripts/ratchet.py")" \
+        "$(sha_of "$REPO/docs/dev/modules.md")" "$(sha_of "$REPO/docs/dev/architecture.md")"
+}
+FP_BEFORE=$(fingerprint)
+
+# ---- 副本 ---------------------------------------------------------------------------------------------
+BASE="$TMP/base"
+mkdir -p "$BASE"
+"$PY" - "$REPO" "$BASE" <<'PY' || { echo "无法创建基础副本" >&2; exit 1; }
+import os, shutil, subprocess, sys
+src, dst = sys.argv[1], sys.argv[2]
+try:
+    out = subprocess.run(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+                         cwd=src, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True).stdout
+    paths = out.decode("utf-8", "surrogateescape").split("\0")
+except (OSError, subprocess.CalledProcessError):   # 没有 git / 不是 git 工作树：遍历目录
+    paths = []
+    skip = (".git", ".build", "DerivedData", "build", "dist", ".swiftpm", "xcuserdata")
+    for dp, dn, fn in os.walk(src):
+        dn[:] = [d for d in dn if d not in skip]
+        paths.extend(os.path.relpath(os.path.join(dp, f), src) for f in fn)
+for p in paths:
+    if not p or not os.path.isfile(os.path.join(src, p)):
+        continue
+    d = os.path.join(dst, p)
+    os.makedirs(os.path.dirname(d), exist_ok=True)
+    shutil.copyfile(os.path.join(src, p), d)
+PY
+# 有 git 就初始化成仓库（与真实使用一致）；没有也行，ratchet.py 会改为遍历目录
+(cd "$BASE" && git init -q) >/dev/null 2>&1 || true
+
+W=""
+new_case() {   # new_case <名字>：从基础副本复制一份全新的工作区，W 指向它
+    W="$TMP/$1"
+    cp -R "$BASE" "$W"
+}
+
+OUT=""
+RC=0
+run() {        # run <ratchet 参数...>：在副本里跑，结果放 OUT / RC
+    OUT=$(cd "$W" && "$PY" scripts/ratchet.py "$@" 2>&1)
+    RC=$?
+}
+
+assert_rc() {  # assert_rc <描述> <期望退出码>
+    if [ "$RC" -eq "$2" ]; then ok "${1}（退出码 ${2}）"; else bad "${1}（期望退出码 ${2}，实际 ${RC}）"; printf '%s\n' "$OUT" | sed 's/^/        | /' | head -20; fi
+}
+assert_out() { # assert_out <描述> <输出里必须有的片段>
+    case "$OUT" in
+        *"$2"*) ok "$1" ;;
+        *) bad "${1}（输出里没有：${2}）"; printf '%s\n' "$OUT" | sed 's/^/        | /' | head -20 ;;
+    esac
+}
+assert_no_out() { # assert_no_out <描述> <输出里不能有的片段>
+    case "$OUT" in
+        *"$2"*) bad "${1}（输出里不该有：${2}）"; printf '%s\n' "$OUT" | sed 's/^/        | /' | head -20 ;;
+        *) ok "$1" ;;
+    esac
+}
+assert_same_file() {  # assert_same_file <描述> <文件> <之前的哈希>
+    if [ "$(sha_of "$2")" = "$3" ]; then ok "${1}"; else bad "${1}（文件被改动了）"; fi
+}
+
+append_line() {  # append_line <副本内路径> <文本>
+    printf '\n%s\n' "$2" >> "$W/$1"
+}
+
+SMALL=FlowVision/Sources/Common/Enum.swift                 # 32 行的小文件：追加不会碰到别的规则
+BIG=FlowVision/Sources/ViewControllerExtension/LargeImage.swift   # >500 行的文件
+
+# ==========================================================================================================
+echo "== 0. 基线状态：当前工作区必须全部通过 =="
+new_case s0
+run check;  assert_rc "check 通过" 0;  assert_out "check 报 OK" "ratchet OK"
+run docs;   assert_rc "docs 零漂移" 0; assert_out "docs 报一致" "0 处偏差"
+run report; assert_rc "report 正常" 0; assert_out "report 打印指标" "max_file_lines"
+run report --json; assert_rc "report --json 正常" 0
+if printf '%s' "$OUT" | "$PY" -c 'import json,sys; d=json.load(sys.stdin); assert d["globalVar"] > 0 and "files_ge_1000" in d'; then ok "report --json 是合法 JSON 且含指标"; else bad "report --json 不是合法 JSON"; fi
+run --help;  assert_rc "--help 正常" 0; assert_out "--help 写明局限" "局限"
+
+# 耗时（目标 ≤2 秒；这里只在明显过慢时失败，避免 CI 机器抖动）
+T0=$("$PY" -c 'import time; print(time.time())')
+run check
+T1=$("$PY" -c 'import time; print(time.time())')
+ELAPSED=$("$PY" -c 'import sys; print("%.2f" % (float(sys.argv[2]) - float(sys.argv[1])))' "$T0" "$T1")
+if "$PY" -c 'import sys; sys.exit(0 if float(sys.argv[1]) < 5.0 else 1)' "$ELAPSED"; then ok "check 耗时 ${ELAPSED} 秒（< 5 秒）"; else bad "check 耗时 ${ELAPSED} 秒，太慢"; fi
+
+# 不依赖当前目录；不依赖 git（源码压缩包场景）
+OUT=$(cd / && "$PY" "$W/scripts/ratchet.py" check 2>&1); RC=$?
+assert_rc "在别的目录下运行 check" 0
+new_case nogit; rm -rf "$W/.git"
+run check; assert_rc "没有 .git 时退回目录遍历，check 仍通过" 0
+
+SYS_PY=/usr/bin/python3
+if [ -x "$SYS_PY" ] && [ "$(command -v "$PY")" != "$SYS_PY" ]; then
+    new_case syspy
+    OUT=$(cd "$W" && "$SYS_PY" scripts/ratchet.py check 2>&1); RC=$?
+    assert_rc "系统自带的 Python（$("$SYS_PY" -c 'import sys; print("%d.%d" % sys.version_info[:2])')）下 check 通过" 0
+fi
+
+# ==========================================================================================================
+echo "== 1. 制造违规：check 必须失败，并点名指标 / 文件 =="
+
+new_case v_bigfile   # 新增 >1000 行的文件
+"$PY" - "$W" <<'PY'
+import sys
+body = "struct BrandNewHuge {\n" + "".join("    static let v%d = %d\n" % (i, i) for i in range(1100)) + "}\n"
+open(sys.argv[1] + "/FlowVision/Sources/Common/BrandNewHuge.swift", "w").write(body)
+PY
+run check
+assert_rc "新增 >1000 行的文件" 1
+assert_out "  点名新文件与严格阈值" "新文件 FlowVision/Sources/Common/BrandNewHuge.swift"
+assert_out "  files_ge_1000 变多" "files_ge_1000: 11 > 基线 10"
+
+new_case v_newfn     # 新文件里 90 行的函数
+"$PY" - "$W" <<'PY'
+import sys
+body = "func ratchetNewLongFn() {\n" + "".join("    let v%d = %d\n" % (i, i) for i in range(88)) + "}\n"
+open(sys.argv[1] + "/FlowVision/Sources/Common/BrandNewLongFn.swift", "w").write(body)
+PY
+run check
+assert_rc "新文件里有 90 行的函数" 1
+assert_out "  点名最长函数" "最长函数 90 行 > 严格阈值 80"
+assert_out "  fn_ge_50 变多" "fn_ge_50: 136 > 基线 135"
+
+new_case v_lock      # 新增 fileDB.lock()
+append_line "$SMALL" 'let _ = fileDB.lock()'
+run check
+assert_rc "新增 fileDB.lock() 调用" 1
+assert_out "  fileDB_lock_unlock 变多" "fileDB_lock_unlock: 194 > 基线 193"
+assert_out "  lock_unlock 变多" "lock_unlock: 329 > 基线 328"
+assert_out "  指到文件" "+1  $SMALL"
+
+new_case v_fngrow    # ≥100 行的函数多一行
+"$PY" - "$W" <<'PY'
+import sys
+p = sys.argv[1] + "/FlowVision/Sources/ViewController.swift"
+lines = open(p, encoding="utf-8").read().split("\n")
+i = next(n for n, l in enumerate(lines) if "func startBackgroundTaskThread" in l)
+lines.insert(i + 1, "        let _ratchetGrow = 0")
+open(p, "w", encoding="utf-8").write("\n".join(lines))
+PY
+run check
+assert_rc "给 677 行的函数加一行" 1
+assert_out "  点名函数" "函数 FlowVision/Sources/ViewController.swift::startBackgroundTaskThread 变长了：678 行 > 基线 677 行"
+assert_out "  点名文件" "FlowVision/Sources/ViewController.swift 变长了"
+
+new_case v_bigfile_grow   # >500 行的文件加一行注释（不含代码）
+append_line "$BIG" '// 一行说明文字'
+run check
+assert_rc ">500 行的文件只加一行说明也不行" 1
+assert_out "  点名文件" "$BIG 变长了"
+
+new_case v_import    # 包路径里 import AppKit
+mkdir -p "$W/Packages/PixyCore/Sources/PixyCore"
+printf 'import AppKit\nimport Foundation\npublic func ratchetCoreProbe() -> Int { 1 }\npublic let ratchetCoreUse = ratchetCoreProbe()\n' > "$W/Packages/PixyCore/Sources/PixyCore/X.swift"
+run check
+assert_rc "PixyCore 里 import AppKit" 1
+assert_out "  FAIL 禁用 import" "FAIL    forbidden_imports"
+assert_out "  点名文件与 import" "Packages/PixyCore/Sources/PixyCore/X.swift  import AppKit"
+run update --force --reason "测试"
+assert_rc "  update --force 也不能豁免绝对规则" 1
+
+new_case v_layer     # 层间违规：Common 引用 AppRoot 的类型
+append_line "$SMALL" 'func ratchetLayerProbe(_ d: AppDelegate?) -> Int { return 1 }'
+run check
+assert_rc "Common 文件引用 AppDelegate" 1
+assert_out "  layer_violations 变多" "layer_violations: 35 > 基线 34"
+assert_out "  点名引用的类型" "AppDelegate（AppRoot）"
+
+new_case v_globalvar
+append_line "$SMALL" 'let _ = globalVar'
+run check
+assert_rc "新增 globalVar 引用" 1
+assert_out "  globalVar 变多" "globalVar: 457 > 基线 456"
+
+new_case v_publicvar
+append_line "$SMALL" 'let _ = publicVar'
+run check
+assert_rc "新增 publicVar 引用" 1
+assert_out "  publicVar 变多" "publicVar: 953 > 基线 952"
+
+new_case v_userdefaults
+append_line "$SMALL" 'let _ = UserDefaults.standard'
+run check
+assert_rc "新增 UserDefaults.standard 调用" 1
+assert_out "  userdefaults 变多" "userdefaults: 174 > 基线 173"
+
+new_case v_commented
+append_line "$SMALL" '// let oldValue = computeSomething(a, b)
+// oldValue.update(c)
+// return oldValue'
+run check
+assert_rc "新增一段注释掉的代码" 1
+assert_out "  commented_code 变多" "commented_code: 875 > 基线 872"
+assert_out "  commented_code_blocks 变多" "commented_code_blocks: 110 > 基线 109"
+
+new_case v_todo
+append_line "$SMALL" '// TODO: 以后再说'
+run check
+assert_rc "新增 TODO" 1
+assert_out "  todo 变多" "todo: 15 > 基线 14"
+
+new_case v_dead
+append_line "$SMALL" 'func ratchetUnusedProbe() {}'
+run check
+assert_rc "新增没人引用的顶层函数" 1
+assert_out "  点名死符号" "func ratchetUnusedProbe"
+
+new_case v_stray     # 同步根里的杂散文件
+printf '# notes\n' > "$W/FlowVision/Sources/Views/AGENTS.md"
+run check
+assert_rc "同步根里放了说明文档" 1
+assert_out "  FAIL 杂散文件" "FAIL    stray_files_in_sync_roots"
+assert_out "  点名文件" "FlowVision/Sources/Views/AGENTS.md"
+
+new_case v_dup       # 同步根里的重名资源
+printf '<xml/>\n' > "$W/FlowVision/Sources/Common/Dup.xib"
+printf '<xml/>\n' > "$W/FlowVision/Sources/Views/Dup.xib"
+run check
+assert_rc "同一目标里两个同名文件" 1
+assert_out "  FAIL 重名" "FAIL    duplicate_basenames"
+
+new_case v_lproj     # 不同 .lproj 里的同名文件是本地化变体，不算重名
+mkdir -p "$W/FlowVision/Sources/Views/Base.lproj" "$W/FlowVision/Sources/Views/de.lproj"
+printf '<xml/>\n' > "$W/FlowVision/Sources/Views/Base.lproj/Same.xib"
+printf '<xml/>\n' > "$W/FlowVision/Sources/Views/de.lproj/Same.xib"
+run check
+assert_rc "不同 .lproj 里的同名文件不算重名" 0
+
+# ==========================================================================================================
+echo "== 2. 允许的改动：不该误伤 =="
+
+new_case ok_smallgrow   # ≤500 行的文件可以长到 500 行
+"$PY" - "$W" <<'PY'
+import sys
+p = sys.argv[1] + "/FlowVision/Sources/Common/Enum.swift"
+open(p, "a", encoding="utf-8").write("".join("// 说明文字 %d\n" % i for i in range(60)))
+PY
+run check
+assert_rc "32 行的文件加 60 行说明文字（仍 ≤500 行）" 0
+
+# ==========================================================================================================
+echo "== 3. update：只许变好 =="
+
+new_case u_refuse    # 变差时拒绝，基线不变
+append_line "$SMALL" 'let _ = globalVar'
+B0=$(sha_of "$W/$BASELINE_REL")
+run update
+assert_rc "基线会变差时 update 拒绝" 1
+assert_out "  说明拒绝原因" "拒绝更新基线"
+assert_out "  点名指标" "globalVar: 457 > 基线 456"
+assert_same_file "  基线文件一个字节都没改" "$W/$BASELINE_REL" "$B0"
+
+new_case u_newstrict # 新文件超过严格阈值时拒绝
+"$PY" - "$W" <<'PY'
+import sys
+body = "struct BrandNew600 {\n" + "".join("    static let v%d = %d\n" % (i, i) for i in range(600)) + "}\n"
+open(sys.argv[1] + "/FlowVision/Sources/Common/BrandNew600.swift", "w").write(body)
+PY
+B0=$(sha_of "$W/$BASELINE_REL")
+run update
+assert_rc "新文件超过 500 行时 update 拒绝" 1
+assert_out "  点名新文件" "新文件 FlowVision/Sources/Common/BrandNew600.swift"
+assert_same_file "  基线文件没被改" "$W/$BASELINE_REL" "$B0"
+
+new_case u_newok     # 达标的新文件（100 行、没有函数、没有新增死符号）：check 通过，update 收进基线
+"$PY" - "$W" <<'PY2'
+import sys
+body = "extension Int {\n" + "".join("    var ratchetOk%d: Int { return %d }\n" % (i, i) for i in range(100)) + "}\n"
+open(sys.argv[1] + "/FlowVision/Sources/Common/BrandNew100.swift", "w").write(body)
+PY2
+run check
+assert_rc "达标的新文件：check 通过" 0
+run update
+assert_rc "  update 把它收进基线" 0
+if grep -q "^file${TAB}FlowVision/Sources/Common/BrandNew100.swift${TAB}lines=102" "$W/$BASELINE_REL"; then ok "  基线里有这个文件的一行"; else bad "  基线里没有这个文件"; fi
+append_line FlowVision/Sources/Common/BrandNew100.swift '// 说明'
+run check
+assert_rc "  收进基线后，≤500 行的文件仍可以在 500 行内增长" 0
+
+new_case u_improve   # 合法改善：删一行 TODO
+"$PY" - "$W" <<'PY'
+import re, sys
+p = sys.argv[1] + "/FlowVision/Sources/ViewController.swift"
+lines = open(p, encoding="utf-8").read().split("\n")
+i = next(n for n, l in enumerate(lines) if re.match(r"^\s*//.*\bTODO\b", l))
+del lines[i]
+open(p, "w", encoding="utf-8").write("\n".join(lines))
+PY
+run check
+assert_rc "删掉一行 TODO：check 通过" 0
+assert_out "  提示改善" "todo: 13 < 基线 14"
+assert_out "  提示去 update" "运行 \`python3 scripts/ratchet.py update\`"
+run check --strict-improve
+assert_rc "  --strict-improve 把未锁定的改善当失败" 1
+B0=$(sha_of "$W/$BASELINE_REL")
+run update
+assert_rc "  update 收紧基线" 0
+if [ "$(sha_of "$W/$BASELINE_REL")" != "$B0" ]; then ok "  基线文件确实变了"; else bad "  基线文件没变"; fi
+CHANGED=$(cd "$W" && diff "$REPO/$BASELINE_REL" "$BASELINE_REL" | grep -c '^[<>]' || true)
+if [ "$CHANGED" -le 4 ]; then ok "  基线只动了 ${CHANGED} 行（逐文件一行，diff 很小）"; else bad "  基线动了 ${CHANGED} 行，太多"; fi
+run check
+assert_rc "  update 之后 check 通过" 0
+assert_out "  没有待锁定的改善" "ratchet OK（0 处改善待锁定）"
+run update
+assert_out "  再次 update 无需改动" "已经是最新"
+
+new_case u_noreason  # --force 必须给原因
+append_line "$SMALL" 'let _ = globalVar'
+B0=$(sha_of "$W/$BASELINE_REL")
+run update --force
+assert_rc "--force 不带 --reason 被拒绝" 2
+assert_same_file "  基线没被改" "$W/$BASELINE_REL" "$B0"
+run update --force --reason "测试：确需新增一处引用"
+assert_rc "--force --reason 可以写入" 0
+assert_out "  记录 waiver" "WAIVED  globalVar: 457 > 基线 456"
+if grep -q "^waiver${TAB}" "$W/$BASELINE_REL"; then ok "  基线里有 waiver 行"; else bad "  基线里没有 waiver 行"; fi
+run check
+assert_rc "  写入后 check 通过" 0
+assert_out "  提示有豁免记录" "豁免记录"
+run update
+assert_rc "  之后正常 update 保留 waiver" 0
+if grep -q "^waiver${TAB}" "$W/$BASELINE_REL"; then ok "  waiver 行仍在"; else bad "  waiver 行丢了"; fi
+
+new_case u_nobase    # 没有基线
+rm -f "$W/$BASELINE_REL"
+run check
+assert_rc "没有基线时 check 退出 2" 2
+assert_out "  提示怎么生成" "update"
+run update
+assert_rc "  update 生成初始基线" 0
+run check
+assert_rc "  生成后 check 通过" 0
+
+new_case u_badbase   # 基线格式坏了
+printf 'garbage\n' > "$W/$BASELINE_REL"
+run check
+assert_rc "基线格式不对时 check 退出 2" 2
+assert_out "  说明读取失败" "基线读取失败"
+
+# ==========================================================================================================
+echo "== 4. docs：文档与源码偏差 =="
+
+new_case d_lines     # 行数写错
+"$PY" - "$W" <<'PY'
+import sys
+p = sys.argv[1] + "/docs/dev/modules.md"
+t = open(p, encoding="utf-8").read()
+assert "### AppDelegate.swift（1308 行）" in t
+open(p, "w", encoding="utf-8").write(t.replace("### AppDelegate.swift（1308 行）", "### AppDelegate.swift（1500 行）"))
+PY
+run docs
+assert_rc "modules.md 里行数写错" 1
+assert_out "  点名文件与数字" "AppDelegate.swift 文档写 1500 行，实际 1308 行"
+run docs --warn-only
+assert_rc "  --warn-only 只打印不失败" 0
+assert_out "  仍然打印偏差" "DRIFT"
+
+new_case d_dirfiles  # 目录文件数写错
+"$PY" - "$W" <<'PY'
+import sys
+p = sys.argv[1] + "/docs/dev/modules.md"
+t = open(p, encoding="utf-8").read()
+assert "## 根级（6 文件）" in t
+open(p, "w", encoding="utf-8").write(t.replace("## 根级（6 文件）", "## 根级（7 文件）"))
+PY
+run docs
+assert_rc "modules.md 里根级文件数写错" 1
+assert_out "  点名" "根级 文档写 7 个文件，实际 6 个"
+
+new_case d_viewsdir  # 「（19 个文件：…）」这种写法也要认
+"$PY" - "$W" <<'PY'
+import sys
+p = sys.argv[1] + "/docs/dev/modules.md"
+t = open(p, encoding="utf-8").read()
+assert "## Views/（19 个文件" in t
+open(p, "w", encoding="utf-8").write(t.replace("## Views/（19 个文件", "## Views/（20 个文件"))
+PY
+run docs
+assert_rc "modules.md 里 Views 文件数写错" 1
+assert_out "  点名" "Views/ 文档写 20 个文件，实际 19 个"
+
+new_case d_total     # 「共 N 个 Swift 文件」
+"$PY" - "$W" <<'PY'
+import sys
+p = sys.argv[1] + "/docs/dev/modules.md"
+t = open(p, encoding="utf-8").read()
+assert "当前共 60 个 Swift 文件" in t
+open(p, "w", encoding="utf-8").write(t.replace("当前共 60 个 Swift 文件", "当前共 61 个 Swift 文件"))
+PY
+run docs
+assert_rc "modules.md 里总文件数写错" 1
+assert_out "  点名" "文档写共 61 个 Swift 文件，实际 60 个"
+
+new_case d_arch      # architecture.md 的总数与目录树
+"$PY" - "$W" <<'PY'
+import sys
+p = sys.argv[1] + "/docs/dev/architecture.md"
+t = open(p, encoding="utf-8").read()
+assert "（60 个 Swift 文件" in t and "（14 个文件）" in t
+t = t.replace("（60 个 Swift 文件", "（61 个 Swift 文件").replace("（14 个文件）", "（15 个文件）")
+open(p, "w", encoding="utf-8").write(t)
+PY
+run docs
+assert_rc "architecture.md 里总数与目录文件数写错" 1
+assert_out "  点名总数" "文档写共 61 个 Swift 文件，实际 60 个"
+assert_out "  点名目录" "Common/ 文档写 15 个文件，实际 14 个"
+
+new_case d_newfile   # 新增源文件但文档没提
+printf 'struct RatchetDocsProbeUnique { }\nlet ratchetDocsProbeUse = RatchetDocsProbeUnique()\nprint(ratchetDocsProbeUse)\n' > "$W/FlowVision/Sources/Common/RatchetDocsProbeFile.swift"
+run docs
+assert_rc "新增源文件但 modules.md 没提到" 1
+assert_out "  点名文件" "RatchetDocsProbeFile.swift 存在，但文档里没有提到"
+assert_out "  同时发现文件总数 / 目录数对不上" "实际 61 个"
+
+# ==========================================================================================================
+echo "== 5. 真实仓库没被改动 =="
+FP_AFTER=$(fingerprint)
+if [ "$FP_BEFORE" = "$FP_AFTER" ]; then ok "真实仓库的 git status、基线、脚本、文档在测试前后一致"; else bad "真实仓库被改动了"; fi
+
+echo
+echo "通过 ${PASS}，失败 ${FAIL}"
+[ "$FAIL" -eq 0 ]
